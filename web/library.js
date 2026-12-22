@@ -1,5 +1,5 @@
 // Home page: sign in, upload recordings (in resumable pieces), list clips and recordings.
-import { api, $, esc, fmtBytes, fmtDuration, ago, toast, copy, jobText, renderHeader, ownerTag, sleep, icon, ask, confirmDialog, promptDialog, menu, blocks, play, calm } from './common.js';
+import { api, $, esc, fmtBytes, fmtDuration, ago, toast, copy, jobText, renderHeader, ownerTag, sleep, icon, ask, confirmDialog, promptDialog, menu, blocks, play, calm, putPiece, stayAwake } from './common.js';
 
 let me = null, status = null, pollTimer = null, ownerFilter = '';
 
@@ -56,19 +56,6 @@ function addFiles(files) {
   pending.push(...list.map((f) => ({ file: f, single })));
   pumpUploads();
 }
-// Phones stop uploading when the screen locks, so keep it on while files go up (where the browser allows it).
-let wake = null;
-async function stayAwake(on) {
-  try {
-    if (on && !wake && navigator.wakeLock && document.visibilityState === 'visible') {
-      wake = navigator.wakeLock.request('screen');
-      const lock = await wake;
-      lock.addEventListener('release', () => { if (wake === lock) wake = null; });
-      wake = lock;
-      if (!uploading && !pending.length) stayAwake(false);
-    } else if (!on && wake) { const w = await wake; wake = null; await w.release(); }
-  } catch { wake = null; /* refused (e.g. low power mode): uploads still work, they just pause while the screen is locked */ }
-}
 document.addEventListener('visibilitychange', () => { if (uploading) stayAwake(true); });
 
 async function pumpUploads() {
@@ -83,23 +70,6 @@ async function pumpUploads() {
   } catch (e) {
     if (e.message !== 'cancelled') toast(`${file.name}: ${e.message}`, true);
   } finally { uploading = false; if (!pending.length) stayAwake(false); pumpUploads(); }
-}
-
-function putPiece(url, blob, onProgress, xhrs) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest(); xhrs.add(xhr);
-    xhr.onloadend = () => xhrs.delete(xhr);
-    xhr.open('PUT', url); xhr.setRequestHeader('X-Clips', '1');
-    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded);
-    xhr.onload = () => {
-      let d = null; try { d = JSON.parse(xhr.responseText); } catch { /* not json */ }
-      if (xhr.status >= 200 && xhr.status < 300 && d) resolve(d);
-      else reject(Object.assign(new Error(d?.error || `upload failed (${xhr.status})`), { status: xhr.status }));
-    };
-    xhr.onerror = () => reject(Object.assign(new Error('connection lost'), { status: 0 }));
-    xhr.onabort = () => reject(new Error('cancelled'));
-    xhr.send(blob);
-  });
 }
 
 async function uploadOne(file) {

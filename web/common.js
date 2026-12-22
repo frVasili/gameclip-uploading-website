@@ -218,3 +218,36 @@ export function jobText(job) {
   if (job.state === 'error') return `failed: ${job.error}`;
   return 'done';
 }
+
+// One piece of an upload (PUT /api/uploads/<id>?offset=N). xhrs: a Set that holds the request while it runs, to abort it.
+export function putPiece(url, blob, onProgress, xhrs) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest(); xhrs.add(xhr);
+    xhr.onloadend = () => xhrs.delete(xhr);
+    xhr.open('PUT', url); xhr.setRequestHeader('X-Clips', '1');
+    xhr.upload.onprogress = (e) => e.lengthComputable && onProgress(e.loaded);
+    xhr.onload = () => {
+      let d = null; try { d = JSON.parse(xhr.responseText); } catch { /* not json */ }
+      if (xhr.status >= 200 && xhr.status < 300 && d) resolve(d);
+      else reject(Object.assign(new Error(d?.error || `upload failed (${xhr.status})`), { status: xhr.status }));
+    };
+    xhr.onerror = () => reject(Object.assign(new Error('connection lost'), { status: 0 }));
+    xhr.onabort = () => reject(new Error('cancelled'));
+    xhr.send(blob);
+  });
+}
+
+// Phones stop working when the screen locks, so it stays on while something runs (where the browser allows it).
+let wake = null, wantAwake = false;
+export async function stayAwake(on) {
+  wantAwake = on;
+  try {
+    if (on && !wake && navigator.wakeLock && document.visibilityState === 'visible') {
+      wake = navigator.wakeLock.request('screen');
+      const lock = await wake;
+      lock.addEventListener('release', () => { if (wake === lock) wake = null; });
+      wake = lock;
+      if (!wantAwake) stayAwake(false);
+    } else if (!on && wake) { const w = await wake; wake = null; await w.release(); }
+  } catch { wake = null; /* refused (e.g. low power mode): the work just pauses while the screen is locked */ }
+}

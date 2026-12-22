@@ -25,6 +25,8 @@ plays right inside Discord. Friends get their own login and their own library.
   uploads). On iPhone, a Shortcut can upload a video straight from the Photos share sheet: each person sets
   theirs up on the **Account** page. One request carries the whole file, so behind Cloudflare that path takes
   videos up to 100 MB; bigger ones go through the site.
+- **Encoding on the visitor's own device** (WebCodecs), if they choose it: faster on PCs and phones with a hardware encoder,
+  and the server is spared. Every result is checked against the recording. Needs https.
 - **Optional GPU encoding** (AMD/Intel VAAPI) for faster exports.
 - One container, no database, nothing phones home. Plain Node + ffmpeg.
 
@@ -105,6 +107,7 @@ See [docs/architecture.md](docs/architecture.md) for how it's put together and [
 - **[Claude](https://github.com/claude)** (Anthropic, via [Claude Code](https://claude.com/claude-code)): wrote the code, tests and
   documentation, and ran the measurements behind the defaults (Discord embed sizes, audio leveling).
   Commits it wrote carry a `Co-Authored-By: Claude` trailer.
+- Video reading/writing in the browser: [Mediabunny](https://mediabunny.dev), MPL-2.0 ([docs/mediabunny-license.txt](docs/mediabunny-license.txt)).
 - Typeface: Inter, SIL Open Font License ([docs/font-licenses.md](docs/font-licenses.md)).
 
 This is AI-written code: it has tests and was checked by hand, but read it before you trust it with anything important,

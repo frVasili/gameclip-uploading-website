@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { config } from './config.js';
 
-const FFMPEG = process.env.FFMPEG || 'ffmpeg';
+export const FFMPEG = process.env.FFMPEG || 'ffmpeg';
 const FFPROBE = process.env.FFPROBE || 'ffprobe';
 const NICE = String(config.encodeNice);       // share the machine: encodes run at low priority
 const THREADS = String(config.encodeThreads);
@@ -15,7 +15,7 @@ const THREADS = String(config.encodeThreads);
 // files, which can leak server files into a "video". So every read of an upload only allows plain local
 // files and real video containers.
 const DEMUXERS = 'mov,mp4,m4a,matroska,webm,avi,flv,mpegts,asf';
-const SAFE = ['-protocol_whitelist', 'file,pipe', '-format_whitelist', DEMUXERS];
+export const SAFE = ['-protocol_whitelist', 'file,pipe', '-format_whitelist', DEMUXERS];
 const SAFE_FORMAT = /^(mov|mp4|m4a|3gp|3g2|mj2|matroska|webm|avi|flv|mpegts|asf)(,|$)/;
 
 // Size presets. Discord embeds were tested on 2026-11-05: every file up to 273 MB embedded, 290-401 MB were
@@ -310,8 +310,9 @@ export function plan(info, edit) {
   // lecture that looks fine at 4K on 2 Mbit/s needs far fewer bits per pixel than fast game footage.
   const srcVideoKbps = info.bitrate > 0 && info.width && info.height ? info.bitrate / 1000 - 128 * Math.max(1, info.audio.length) : 0;
   // Bits the source spent on a picture this size (bitrate scales with pixel rate^0.75), in H.264 terms: HEVC/AV1/VP9
-  // need ~30-40% fewer bits than our H.264 output, and the GPU encoder ~25% more than x264 (margin 1.15).
-  const codecFactor = (info.vcodec && info.vcodec !== 'h264' ? 1.4 : 1) * (edit.gpu ? 1.15 : 1);
+  // need ~30-40% fewer bits than our H.264 output, and the GPU encoder (ours, or the one
+  // in the visitor's device) ~25% more than x264 (margin 1.15).
+  const codecFactor = (info.vcodec && info.vcodec !== 'h264' ? 1.4 : 1) * (edit.gpu || edit.device ? 1.15 : 1);
   const sourceNeed = (c) => srcVideoKbps > 0 ? codecFactor * srcVideoKbps * Math.pow((c.w * c.h * c.fps) / (info.width * info.height * srcFps), 0.75) : Infinity;
   let out;
   if (want) out = choose(Math.min(want, maxH), Math.min(fpsWant || srcFps, srcFps));
@@ -347,6 +348,8 @@ export function plan(info, edit) {
   const maxBytes = mode.kind === 'crf' && mode.maxrate ? Math.round(Math.min(preset.cap || Infinity, (mode.maxrate + audioKbps) * 125 * dur)) : null;
   return { preset: edit.preset in PRESETS ? edit.preset : 'discord', cap: preset.cap, dur, ...out, audioKbps, activeTracks, budget, ceiling, mode, estBytes: Math.round(estBytes), maxBytes };
 }
+// Hardware encoders (ours, or the one in the visitor's device) have no 2-pass or CRF worth using: one target bitrate.
+export const hardwareKbps = (p) => Math.round(p.cap ? (p.mode.kind === '2pass' ? p.mode.kbps * 0.97 : Math.min(p.ceiling, p.budget)) : p.mode.maxrate * 0.75);
 
 // gpu: false (all on the CPU), 'upload' (CPU filters, frames go to the GPU encoder) or 'full' (frames stay on the
 // GPU from decoding to encoding; no video fades then, they only exist as CPU filters)
@@ -424,6 +427,28 @@ async function testGpu() {
 // codecs the GPU (VAAPI) decodes; others are decoded on the CPU. A failed GPU decode falls back to the CPU.
 const FULL_GPU_CODECS = new Set(['h264', 'hevc']);
 
+const cutArgs = (src, edit, p) => ['-ss', edit.start.toFixed(3), '-t', p.dur.toFixed(3), ...SAFE, '-i', src];
+
+// The clip's sound (mix, leveling, standard volume, fades) as an .m4a next to the video. Nothing to do without audio.
+export async function makeAudio(src, info, edit, p, outFile) {
+  if (!p.activeTracks.length) return {};
+  const t0 = Date.now();
+  let loud = null;
+  if (edit.normalize !== false) {
+    const err = await run(FFMPEG, ['-hide_banner', '-nostdin', '-nostats', ...cutArgs(src, edit, p), '-filter_complex', filters(info, edit, p, 'measure'), '-map', '[a]', '-f', 'null', '-'], { stderr: true });
+    const m = parseLoudness(err);
+    if (Number.isFinite(m.I)) loud = m;   // silence: leave it alone
+  }
+  await run(FFMPEG, ['-hide_banner', '-nostdin', '-y', '-v', 'error', ...cutArgs(src, edit, p), '-filter_complex', filters(info, edit, p, loud, false, 'audio'),
+    '-map', '[a]', '-c:a', 'aac', '-b:a', `${p.audioKbps}k`, '-ac', '2', '-f', 'mp4', outFile]);
+  return { secs: (Date.now() - t0) / 1000 };
+}
+
+// Copies the finished video and audio into the final file, fast start for the web.
+export const join = (video, audio, edit, p, outFile) => run(FFMPEG, ['-hide_banner', '-nostdin', '-y', '-v', 'error', ...SAFE, '-i', video, ...(p.activeTracks.length ? ['-i', audio] : []),
+  '-map', '0:v:0', ...(p.activeTracks.length ? ['-map', '1:a:0'] : []), '-c', 'copy',
+  '-map_metadata', '-1', '-map_chapters', '-1', '-metadata', `title=${(edit.title || '').slice(0, 200)}`, '-movflags', '+faststart', outFile]);
+
 export async function render(src, info, edit, outFile, tmpDir, onProgress = () => {}) {
   info = await withColor(src, info);
   const p = plan(info, edit);
@@ -433,20 +458,9 @@ export async function render(src, info, edit, outFile, tmpDir, onProgress = () =
   // Video and audio are made at the same time, into two temporary files that are joined at the end (no re-encode):
   // the audio side (measure the loudness of the exact mix, then encode it) runs on the CPU while the video encodes.
   const tmpV = path.join(tmpDir, `v-${path.basename(outFile)}`), tmpA = path.join(tmpDir, `a-${path.basename(outFile, '.mp4')}.m4a`);
-  const cut = () => ['-ss', edit.start.toFixed(3), '-t', p.dur.toFixed(3), ...SAFE, '-i', src];
-  let loud = null, audioSecs = 0;
-  const audioSide = async () => {
-    if (!p.activeTracks.length) return;
-    const ta = Date.now();
-    if (edit.normalize !== false) {
-      const err = await run(FFMPEG, ['-hide_banner', '-nostdin', '-nostats', ...cut(), '-filter_complex', filters(info, edit, p, 'measure'), '-map', '[a]', '-f', 'null', '-'], { stderr: true });
-      const m = parseLoudness(err);
-      if (Number.isFinite(m.I)) loud = m;   // silence: leave it alone
-    }
-    await run(FFMPEG, ['-hide_banner', '-nostdin', '-y', '-v', 'error', ...cut(), '-filter_complex', filters(info, edit, p, loud, false, 'audio'),
-      '-map', '[a]', '-c:a', 'aac', '-b:a', `${p.audioKbps}k`, '-ac', '2', '-f', 'mp4', tmpA]);
-    audioSecs = (Date.now() - ta) / 1000;
-  };
+  const cut = () => cutArgs(src, edit, p);
+  let sound = {};
+  const audioSide = async () => { sound = await makeAudio(src, info, edit, p, tmpA); };
   // GPU: decode on the GPU too when it can (much less work for the CPU), else decode on the CPU and upload
   let gpuMode = !useGpu ? false : !edit.videoFade && !isHdr(info) && !rotated(info) && FULL_GPU_CODECS.has(info.vcodec) && info.pixFmt === 'yuv420p' ? 'full' : 'upload';
   const preset = p.dur <= 120 ? 'medium' : p.dur <= 600 ? 'fast' : 'veryfast';
@@ -481,7 +495,7 @@ export async function render(src, info, edit, outFile, tmpDir, onProgress = () =
 
   const videoSide = async () => {
     if (useGpu) {
-      await gpuPass(p.cap ? Math.round(p.mode.kind === '2pass' ? p.mode.kbps * 0.97 : Math.min(p.ceiling, p.budget)) : Math.round(p.mode.maxrate * 0.75), 0, 0.92);   // GPU best quality: VBR below the CPU's peak cap
+      await gpuPass(hardwareKbps(p), 0, 0.92);   // GPU best quality: VBR below the CPU's peak cap
     } else if (p.mode.kind === 'crf') {
       const rate = ['-crf', String(p.mode.crf), ...(p.mode.maxrate ? ['-maxrate', `${p.mode.maxrate}k`, '-bufsize', `${p.mode.maxrate * 2}k`] : [])];
       await run(FFMPEG, [...input(), ...common(), ...rate, ...audio, ...meta, tmpV], { duration: p.dur, onProgress: (f) => onProgress(f * 0.92) });
@@ -506,16 +520,14 @@ export async function render(src, info, edit, outFile, tmpDir, onProgress = () =
     }
     if (p.cap && total() > p.cap) throw new Error('could not get the clip under the size cap');
     // join: copy both streams into the final file, fast start for the web
-    await run(FFMPEG, ['-hide_banner', '-nostdin', '-y', '-v', 'error', '-i', tmpV, ...(p.activeTracks.length ? ['-i', tmpA] : []),
-      '-map', '0:v:0', ...(p.activeTracks.length ? ['-map', '1:a:0'] : []), '-c', 'copy',
-      '-map_metadata', '-1', '-map_chapters', '-1', '-metadata', `title=${(edit.title || '').slice(0, 200)}`, '-movflags', '+faststart', outFile]);
+    await join(tmpV, tmpA, edit, p, outFile);
   } finally {
     for (const f of fs.readdirSync(tmpDir)) if (f.startsWith(path.basename(passlog))) fs.rmSync(path.join(tmpDir, f), { force: true });
     for (const f of [tmpV, tmpA]) fs.rmSync(f, { force: true });
   }
   onProgress(1);
-  console.log(`rendered ${path.basename(outFile)}: ${p.dur.toFixed(1)} s at ${p.w}x${p.h} ${p.fps} fps in ${((Date.now() - t0) / 1000).toFixed(1)} s (${gpuMode ? `gpu ${gpuMode}` : 'cpu'}, ${p.mode.kind}; audio alongside in ${audioSecs.toFixed(1)} s)`);
-  return { bytes: fs.statSync(outFile).size, plan: p, gpu: useGpu, loudness: loud && { measured: loud.I, target: LOUDNESS.I } };
+  console.log(`rendered ${path.basename(outFile)}: ${p.dur.toFixed(1)} s at ${p.w}x${p.h} ${p.fps} fps in ${((Date.now() - t0) / 1000).toFixed(1)} s (${gpuMode ? `gpu ${gpuMode}` : 'cpu'}, ${p.mode.kind}; audio alongside in ${(sound.secs || 0).toFixed(1)} s)`);
+  return { bytes: fs.statSync(outFile).size, plan: p, gpu: useGpu };
 }
 
 export async function thumbnail(videoFile, t, outFile, maxW = 1280) {

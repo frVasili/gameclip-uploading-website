@@ -9,7 +9,8 @@ import * as store from './store.js';
 import * as auth from './auth.js';
 import * as uploads from './uploads.js';
 import { json, send, sendFile, readBody } from './http.js';
-import { probe, prepare, convertPreview, render, plan, thumbnail, PRESETS, LEVELING, LOUDNESS, measureTrack, makeLeveledPreview, makePoster, CUSTOM_MB, gpu, detectGpu, maxOf } from './media.js';
+import { probe, prepare, convertPreview, render, plan, thumbnail, PRESETS, LEVELING, LOUDNESS, measureTrack, makeLeveledPreview, makePoster, CUSTOM_MB, gpu, detectGpu, maxOf, hardwareKbps } from './media.js';
+import { finishDeviceClip, deviceCan } from './device.js';
 
 let FFMPEG_VERSION = 'unknown';
 try { FFMPEG_VERSION = execFileSync(process.env.FFMPEG || 'ffmpeg', ['-version']).toString().split('\n')[0].replace(/ Copyright.*/, ''); } catch { /* unknown */ }
@@ -63,7 +64,7 @@ async function pump() {
 // error text shown to users: no server paths, no ffmpeg noise
 export const userError = (msg) => String(msg || '').replace(/(?:\/[\w.@+-]+)+\/?/g, 'the file').replace(/\s*\|\s*Last message repeated \d+ times/g, '').slice(0, 300);
 const jobView = (j) => j && { id: j.id, kind: j.kind, state: j.state, progress: j.progress, error: j.error && userError(j.error),
-  clipId: j.clipId, sourceId: j.sid, position: j.state === 'queued' ? queue.indexOf(j) + 1 : 0 };
+  clipId: j.clipId, redone: j.redone, sourceId: j.sid, position: j.state === 'queued' ? queue.indexOf(j) + 1 : 0 };
 const activeJobsOf = (owner) => [...jobs.values()].filter((j) => j.owner === owner && (j.state === 'queued' || j.state === 'running')).length;
 
 function prepareJob(s) {
@@ -174,13 +175,18 @@ function cleanEdit(info, e) {
     customMB: Math.round(num(e.customMB, CUSTOM_MB.min, CUSTOM_MB.max, CUSTOM_MB.def)),
     resolution: ['auto', 'source', '2160', '1440', '1080', '720', '480'].includes(String(e.resolution)) ? String(e.resolution) : 'auto',
     fps: ['source', '60', '30'].includes(String(e.fps)) ? String(e.fps) : 'source',
-    gpu: !!e.gpu,
+    gpu: !!e.gpu, device: !!e.device,   // device: the picture is encoded by the visitor's device
   };
 }
 const cleanTitle = (t) => String(t ?? '').replace(/[\u0000-\u001f]/g, ' ').trim().slice(0, 200);
 
-function exportJob(s, edit) {
+// upload: the picture, encoded by the visitor's device (server/device.js); anything wrong with it and the clip is
+// encoded here after all.
+const deviceFile = (clipId) => path.join(store.TMP, `${clipId}.device.mp4`);
+for (const f of fs.readdirSync(store.TMP)) if (f.endsWith('.device.mp4')) fs.rmSync(path.join(store.TMP, f), { force: true });   // left by a restart
+function exportJob(s, edit, upload = null) {
   const clipId = store.randomId();
+  if (upload) uploads.claimUpload(upload, deviceFile(clipId));
   const meta = store.getSource(s.id);
   meta.edit = edit;
   meta.exports = [{ clipId, created: Date.now(), state: 'queued', title: edit.title }, ...(meta.exports || [])];
@@ -190,28 +196,37 @@ function exportJob(s, edit) {
     const x = (m.exports || []).find((y) => y.clipId === clipId); if (x) Object.assign(x, patch);
     store.saveSource(m);
   };
-  return enqueue({
+  const job = {
     kind: 'render', sid: s.id, clipId, owner: s.owner,
     run: async (progress) => {
       setState({ state: 'running' });
       const m = store.getSource(s.id);
       if (!m) throw new Error('the upload was deleted');
       const tmp = path.join(store.TMP, `${clipId}.mp4`), tmpJpg = path.join(store.TMP, `${clipId}.jpg`);
-      const r = await render(path.join(store.sourceDir(s.id), m.file), m.info, edit, tmp, store.TMP, progress);
+      const src = path.join(store.sourceDir(s.id), m.file);
+      let r = null;
+      if (upload) {
+        try { r = await finishDeviceClip(src, m.info, edit, deviceFile(clipId), tmp, store.TMP, progress); } catch (e) {
+          console.error(`${clipId}: not using the clip the visitor's device made, encoding it here: ${e.message}`);
+          edit = { ...edit, device: false }; job.redone = true; progress(0);
+        } finally { fs.rmSync(deviceFile(clipId), { force: true }); }
+      }
+      r ||= await render(src, m.info, edit, tmp, store.TMP, progress);
       let hasThumb = false;
       try { await thumbnail(tmp, edit.thumbTime - edit.start, tmpJpg); hasThumb = true; } catch (e) { console.error('thumbnail:', e.message); }
       fs.renameSync(tmp, store.clipFile(clipId, 'mp4'));
       if (hasThumb) fs.renameSync(tmpJpg, store.clipFile(clipId, 'jpg'));
       store.saveClip({ id: clipId, owner: m.owner, title: edit.title || m.name.replace(/\.[^.]+$/, ''), created: Date.now(),
         width: r.plan.w, height: r.plan.h, fps: r.plan.fps, duration: r.plan.dur, size: r.bytes, hasThumb, sourceId: s.id,
-        preset: r.plan.preset, gpu: r.gpu, edit });
+        preset: r.plan.preset, gpu: r.gpu, device: !!edit.device, edit });
       setState({ state: 'done', size: r.bytes });
     },
     onError: (e) => {
       for (const ext of ['mp4', 'jpg']) fs.rmSync(path.join(store.TMP, `${clipId}.${ext}`), { force: true });
       setState({ state: 'error', error: userError(e.message) });
     },
-  });
+  };
+  return enqueue(job);
 }
 
 // ---- views ----
@@ -439,7 +454,8 @@ export async function handleApi(req, res, url, user) {
       return sendFile(req, res, out, { 'Cache-Control': 'private, max-age=86400' });
     }
     if (sub === 'plan' && m === 'POST') {
-      try { return json(res, 200, plan(s.info, cleanEdit(s.info, await body(req)))); } catch (e) { return sendErr(res, e); }
+      // deviceKbps: what a device should aim for (null: this recording has to be encoded on the server)
+      try { const pl = plan(s.info, cleanEdit(s.info, await body(req))); return json(res, 200, { ...pl, deviceKbps: deviceCan(s.info) ? hardwareKbps(pl) : null }); } catch (e) { return sendErr(res, e); }
     }
     if (sub === 'export' && m === 'POST') {
       if (s.status !== 'ready') return json(res, 409, { error: 'this upload is still being prepared' });
@@ -447,10 +463,20 @@ export async function handleApi(req, res, url, user) {
       const free = store.diskFree();
       if (free !== null && free < config.minFreeBytes) return json(res, 507, { error: 'not enough disk space on the server' });
       if (!user.admin && activeJobsOf(user.id) >= config.maxJobsPerUser) return json(res, 429, { error: `you already have ${config.maxJobsPerUser} exports waiting; wait for one to finish` });
-      let edit;
-      try { edit = cleanEdit(s.info, await body(req)); plan(s.info, edit); } catch (e) { return sendErr(res, e); }
-      return json(res, 202, jobView(exportJob(s, edit)));
+      let edit, upload = null;
+      try {
+        const b = await body(req);
+        if (b.upload !== undefined) {   // the picture, already encoded by the visitor's device
+          upload = store.UPLOAD_ID.test(String(b.upload)) ? uploads.getUpload(String(b.upload)) : null;
+          if (!upload || upload.owner !== user.id) return json(res, 404, { error: 'no such upload' });
+          if (upload.received !== upload.size) return json(res, 409, { error: `only ${upload.received} of ${upload.size} bytes arrived` });
+        }
+        edit = cleanEdit(s.info, { ...b, device: !!upload }); plan(s.info, edit);
+      } catch (e) { return sendErr(res, e); }
+      return json(res, 202, jobView(exportJob(s, edit, upload)));
     }
+    // the recording as uploaded, in pieces: read by a browser that encodes the clip itself
+    if (sub === 'recording' && m === 'GET') return sendFile(req, res, srcFile, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'private, max-age=86400' }, { maxRange: MEDIA_PIECE });
     if (m === 'GET') {
       const f = /^(preview\.mp4|audio-\d+(?:-(?:light|strong))?\.m4a|peaks-\d+(?:-(?:light|strong))?\.json)$/.exec(sub);
       if (f) return sendFile(req, res, path.join(store.sourceDir(s.id), f[1]), { 'Cache-Control': 'private, max-age=86400' }, { maxRange: MEDIA_PIECE });

@@ -44,11 +44,12 @@ JSON in and out. Errors: `{ "error": "message" }` with a 4xx/5xx status.
   preset: "discord"|"medium"|"small"|"upload"|"original"|"custom",
   customMB: 1..100000 (default 100),           // size cap in MB when preset is "custom"
   resolution: "auto"|"source"|"2160"|"1440"|"1080"|"720"|"480", fps: "source"|"60"|"30",
+  device: bool,                                 // set by the server: the picture was encoded by the visitor's device
   gpu: bool }                                   // VAAPI encode if the server has it (default: GPU_DEFAULT)
 ```
-**Job**: `{ id: "10 chars", kind: "prepare"|"preview"|"render", state: "queued"|"running"|"done"|"error", progress: 0..1, error?, clipId?, sourceId, position }`
+**Job**: `{ id: "10 chars", kind: "prepare"|"preview"|"render", state: "queued"|"running"|"done"|"error", progress: 0..1, error?, clipId?, sourceId, position, redone? }` (redone: the picture a device sent was not usable, the server encoded the clip itself)
 
-**Clip**: `{ id: "12 chars", owner, ownerName, title, created, width, height, fps, duration, size, hasThumb, sourceId, sourceGone, preset, gpu, edit?: Edit, url, mp4 }` (sourceGone: the recording was deleted; the clip stays). `edit` is the cleaned settings used to make a finished clip; it is available only through signed-in clip API routes, never public pages or files.
+**Clip**: `{ id: "12 chars", owner, ownerName, title, created, width, height, fps, duration, size, hasThumb, sourceId, sourceGone, preset, gpu, device?, edit?: Edit, url, mp4 }` (sourceGone: the recording was deleted; the clip stays). `edit` is the cleaned settings used to make a finished clip; it is available only through signed-in clip API routes, never public pages or files.
 
 ## Uploads (in pieces)
 | method | path | |
@@ -75,13 +76,15 @@ The admin disabling someone or giving them a new password also removes their key
 | GET | `/api/status` | `{ user: { …, used, quota }, queue, siteName, presets, leveling, loudnessTarget, gpu: { available }, chunkSize, maxUpload, publicBase }`; the admin also gets `diskFree, ffmpeg, gpu details, running, retentionDays` |
 | GET | `/api/sources[?owner=<id>]` | Source[] newest first (`owner` filter: admin) |
 | GET / PATCH / DELETE | `/api/sources/<sid>` | read; `{ edit?, name? }` autosave; delete the recording (its clips stay online) |
-| POST | `/api/sources/<sid>/plan` | Edit → `{ w, h, fps, dur, audioKbps, cap, estBytes, maxBytes, mode, activeTracks, … }` or 400. `mode.kind` "2pass": lands near `estBytes`; "crf" (quality-based): `estBytes` is a rough guess and `maxBytes` (null if unknown) an upper bound |
+| POST | `/api/sources/<sid>/plan` | Edit → `{ w, h, fps, dur, audioKbps, cap, estBytes, maxBytes, mode, activeTracks, deviceKbps, … }` or 400. `deviceKbps`: the bitrate a visitor's device should aim for (send `device: true` in the Edit for a plan made for that), null if the recording has to be encoded on the server (HDR). `mode.kind` "2pass": lands near `estBytes`; "crf" (quality-based): `estBytes` is a rough guess and `maxBytes` (null if unknown) an upper bound |
 | POST | `/api/sources/<sid>/export` | Edit → 202 Job. 409 not ready, 413 when a friend is at quota (delete recordings/clips or ask the admin), 507 when free disk is below the configured reserve, 429 too many waiting exports (friends) |
+| | …`/export` with `upload` | The Edit plus `upload: "<upload id>"`: a finished upload (all pieces there, **not** `/complete`d) with the clip's picture, encoded by the visitor's device: a silent H.264 MP4 of exactly the planned `w`×`h` and length, starting at the clip's start, picture fades included. The server checks it against the recording, adds the sound, and encodes the clip itself if anything is off. 404 unknown upload, 409 not all bytes arrived |
 | POST | `/api/sources/<sid>/preview` | → Source. Starts converting preview.mp4 if `preview` is "needed" or "error" (the editor calls this when the browser can't play the recording) |
 | POST | `/api/sources/<sid>/leveled` | `{ n, level }` → `{ url, peaks }` leveled preview of a track (made once, cached) |
 | POST | `/api/sources/<sid>/loudness` | `{ tracks: [{ n, level }] }` → `[{ n, level, lufs }]` |
 | GET | `/api/sources/<sid>/poster.jpg` | Owner/admin only. Lazily creates and caches a 480px JPEG recording thumbnail; 404 when the recording is not ready or a poster cannot be made |
 | DELETE | `/api/sources/<sid>/exports/<clipId>` | dismiss a failed export (a finished one is deleted with its clip) |
+| GET | `/api/sources/<sid>/recording` | the uploaded file itself, for encoding in the browser (Range, at most 8 MiB per answer) |
 | GET | (Range requests to editor and library media are answered in pieces of at most 8 MiB) `/api/sources/<sid>/preview.mp4`, `original.mp4` (if `direct` and the preview isn't made), `audio-<n>[-light\|-strong].m4a`, `peaks-<n>[-light\|-strong].json` | editor media |
 | GET | `/api/jobs/<id>` | Job |
 | GET | `/api/clips[?owner=<id>]` | Clip[] |

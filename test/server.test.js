@@ -206,6 +206,47 @@ test('upload in pieces, prepare, export, public page; others cannot see it', { s
   assert.equal((await anon(`/${j.clipId}`)).status, 404);
 });
 
+test('a clip encoded by the visitor\'s device: used when it matches the recording, encoded here when it does not', { skip: !HAVE_FFMPEG && 'needs ffmpeg', timeout: 180e3 }, async () => {
+  const f = path.join(dir, 'dev.mp4');
+  const ff = (...a) => { const g = spawnSync('ffmpeg', ['-v', 'error', '-y', ...a]); assert.equal(g.status, 0, String(g.stderr)); };
+  ff('-f', 'lavfi', '-i', 'testsrc2=size=640x360:rate=30:duration=4', '-f', 'lavfi', '-i', 'sine=d=4', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-c:a', 'aac', f);
+  const sid = (await upload(alex, f, 'dev.mp4')).json.id;
+  for (let i = 0; i < 100 && (await alex(`/api/sources/${sid}`)).json.status !== 'ready'; i++) await new Promise((x) => setTimeout(x, 100));
+  const rec = await fetch(`${BASE}/api/sources/${sid}/recording`);
+  assert.equal(rec.status, 401, 'the recording itself is private');
+  const edit = { start: 1, end: 3, preset: 'small', videoFade: true, fadeIn: 0.5 };
+  const pl = (await alex(`/api/sources/${sid}/plan`, { method: 'POST', body: { ...edit, device: true } })).json;
+  assert.ok(pl.deviceKbps > 0);
+  const picture = async (who, name, vf, ...more) => {   // what a browser would send: silent, trimmed, faded
+    const out = path.join(dir, name);
+    ff('-ss', '1', '-t', '2', '-i', f, '-an', '-vf', `fade=t=in:st=0:d=0.5${vf}`, '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', ...more, out);
+    const buf = fs.readFileSync(out);
+    const u = (await who('/api/uploads', { method: 'POST', body: { name, size: buf.length } })).json;
+    for (let o = 0; o < buf.length; o += u.chunkSize) await who(`/api/uploads/${u.id}?offset=${o}`, { method: 'PUT', raw: buf.subarray(o, o + u.chunkSize) });
+    return u.id;
+  };
+  const make = async (id) => {
+    const job = await alex(`/api/sources/${sid}/export`, { method: 'POST', body: { ...edit, upload: id } });
+    assert.equal(job.status, 202, job.text);
+    let j;
+    for (let i = 0; i < 300; i++) { j = (await alex(`/api/jobs/${job.json.id}`)).json; if (j.state === 'done' || j.state === 'error') break; await new Promise((x) => setTimeout(x, 100)); }
+    assert.equal(j.state, 'done', j.error);
+    return { redone: !!j.redone, clip: (await alex(`/api/clips/${j.clipId}`)).json };
+  };
+  const good = await make(await picture(alex, 'd-good.mp4', ''));
+  assert.equal(good.redone, false); assert.equal(good.clip.device, true);
+  const pr = spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'json', `${BASE}/${good.clip.id}.mp4`], { encoding: 'utf8' });
+  assert.deepEqual(JSON.parse(pr.stdout).streams.map((x) => x.codec_type).sort(), ['audio', 'video'], 'the server added the sound');
+  const damaged = await make(await picture(alex, 'd-bad.mp4', ",drawbox=x=100:y=80:w=260:h=180:color=gray:t=fill:enable='between(t,1,1.5)'"));
+  assert.equal(damaged.redone, true, 'grey blocks for half a second are noticed'); assert.equal(damaged.clip.device, false);
+  assert.equal((await make(await picture(alex, 'd-size.mp4', ',scale=320:180'))).redone, true, 'wrong size');
+  assert.equal((await make(await picture(alex, 'd-short.mp4', '', '-t', '1'))).redone, true, 'wrong length');
+  const theirs = await picture(admin, 'd-admin.mp4', '');
+  assert.equal((await alex(`/api/sources/${sid}/export`, { method: 'POST', body: { ...edit, upload: theirs } })).status, 404, 'someone else\'s upload');
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'tmp')), [], 'nothing left behind');
+  await alex(`/api/sources/${sid}`, { method: 'DELETE' });
+});
+
 test('phone shortcut: upload keys are per person, shown once, replaceable, and only upload', async () => {
   const robin = client();
   const made = await admin('/api/users', { method: 'POST', body: { name: 'Robin' } });

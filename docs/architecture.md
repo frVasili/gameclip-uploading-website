@@ -12,6 +12,7 @@
   flaky connections; one request through the proxy is slower than the line).
 - `server/media.js`: probe, editor previews (silent video, per-track audio, peaks, leveled previews), the size
   planner, the render (x264 two-pass / CRF, or VAAPI), audio graph (leveling, mix, normalization, limiter).
+- `server/device.js`: clips encoded by the visitor's device: checks the file against the recording, adds the sound.
 - `server/pages.js`: anonymous watch pages with Open Graph video tags, access log (no IPs).
 - `server/store.js`: files under `DATA_DIR`; ids; usage per owner.
 - `web/`: `home.html` + `library.js` (sign-in, upload, library), `editor.html` + `editor.js`, `admin.html` +
@@ -21,6 +22,8 @@
   The look is "Aqua" (old OS X / iTunes): grey gradient toolbar, source-list sidebar that becomes a bottom tab bar
   on phones, white content, glossy push buttons; light only. Motion (end of app.css) is short and physical: alerts pop, notices flip in,
   new items pop into place, deleted ones shrink away; all of it is off under `prefers-reduced-motion`. Installable: `/manifest.webmanifest` (index.js) + `icon-192/512.png`, `apple-touch-icon.png`.
+  `device.js` + `device-worker.js` encode clips in the browser (below); `mediabunny.js` is the vendored Mediabunny 1.66.8
+  (`dist/bundles/mediabunny.min.mjs` from npm, unchanged; MPL-2.0, docs/mediabunny-license.txt), loaded only by the worker.
   `/enctest` (`enctest.*`) measures the visitor's browser video encoders.
   UI rules: no grey helper paragraphs (use structure, defaults, labels, `title` tooltips); no `confirm()`/`prompt()`
   (use the dialogs); numbers and timecodes in `.num`.
@@ -31,6 +34,20 @@
 - `docs/API.md` (API contract, keep it in sync), `docs/discord-embeds.md` (measured embed limits).
 - `test/`: `npm test` (unit tests + an end-to-end test that starts the server; needs ffmpeg).
 - `Dockerfile`, `compose.yml`, `examples/`, `.github/workflows/docker.yml` (tests, then multi-arch image to GHCR).
+
+## Encoding on the visitor's device
+Optional, chosen per device (`localStorage` `clips-encode`; asked at the first export, changed on the account page or under
+More options). The browser reads the trimmed part of the recording (`/recording`, Range), decodes and encodes it with WebCodecs
+in a worker, and uploads a silent MP4; the server makes the sound exactly as for its own encodes and joins the two. So no
+browser needs an AAC encoder (Firefox has none, Chromium only on some systems), and leveling and loudness stay the same.
+- Offered (popup) only with a hardware H.264 encoder. With a software one it can still be picked. WebCodecs needs https.
+- Any failure, a stall of 45 s, or "Use the server" falls back to the normal export. HDR recordings always use the server.
+- Colours: frames that need a canvas (scaling, rotation, fades, Firefox's BGRX frames) are converted to BT.709 limited range by
+  our own code. Given a canvas, Chromium 156 writes full range and Firefox 162 the BT.601 matrix labelled as BT.709.
+- The server trusts nothing: codec, profile, size, length and bytes have to match the plan, and the picture is compared with
+  the recording at 160 px width, every third frame (whole clip up to 60 s, else 30 windows of 2 s). `LIMITS` in device.js come
+  from real clips: undamaged ones scored 0.82 or more in the worst blocks, clips broken by a GPU decoder had dozens of
+  frames below 0.7. Short, small damage between the compared places can still slip through.
 
 ## Measured facts the defaults rely on
 - Discord embeds (tested 2026-11): files up to 273 MB embedded; 290-401 MB were hit or miss; 421 MB and up

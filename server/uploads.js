@@ -125,6 +125,8 @@ export function finishUpload(u, sid) {
   store.deleteUploadMeta(u.id);
   return file;
 }
+// Takes a finished upload that isn't a recording (a clip encoded by the visitor's device) out of the uploads.
+export function claimUpload(u, file) { fs.renameSync(part(u.id), file); store.deleteUploadMeta(u.id); }
 export const partPath = part;
 
 // Unfinished uploads untouched for a day are dropped.

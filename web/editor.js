@@ -1,5 +1,6 @@
 // Editor: preview with live audio mixing, waveform timeline with trim handles, export.
 import { api, $, esc, fmtBytes, fmtTime, fmtDuration, parseTime, toast, copy, debounce, sleep, waitJob, jobText, renderHeader, requireUser, icon } from './common.js';
+import { deviceEncoder, encodeChoice, setEncodeChoice, whereToEncode, encodeOnDevice, lastEncode } from './device.js';
 
 const sid = location.pathname.split('/').pop();
 const base = `/api/sources/${sid}`;
@@ -515,12 +516,23 @@ $('#resetTrim').onclick = () => { edit.start = 0; edit.end = info.duration; show
 for (const k of ['fadeIn', 'fadeOut']) $(`#${k}`).addEventListener('input', (ev) => { edit[k] = Math.min(10, Math.max(0, Number(ev.target.value) || 0)); changed(); });
 $('#videoFade').onchange = (ev) => { edit.videoFade = ev.target.checked; changed(); };
 $('#normalize').onchange = (ev) => { edit.normalize = ev.target.checked; changed(); };
+$('#where').onchange = (ev) => { setEncodeChoice(ev.target.value); syncWhere(); updatePlan(); };
 $('#gpu').onchange = (ev) => { edit.gpu = ev.target.checked; changed(); };
 $('#title').addEventListener('input', (ev) => { edit.title = ev.target.value; changed(); });
 for (const k of ['resolution', 'fps']) $(`#${k}`).onchange = (ev) => { edit[k] = ev.target.value; changed(); };
 $('#setStart').onclick = () => { edit.start = Math.min(video.currentTime, edit.end - MIN_LEN); showTrim(); changed(); };
 $('#setEnd').onclick = () => { edit.end = Math.max(video.currentTime, edit.start + MIN_LEN); showTrim(); changed(); };
 $('#setThumb').onclick = () => { edit.thumbTime = Math.min(Math.max(video.currentTime, edit.start), edit.end); changed(); toast('Thumbnail set to this frame'); };
+
+// Encoding on this device (device.js): offered only where the browser can do it. The server's GPU switch means nothing then.
+let canDevice = null, serverGpu = false;
+const onDevice = () => !!canDevice && encodeChoice() === 'device';
+function syncWhere() {
+  $('#whereWrap').hidden = !canDevice;
+  $('#where').value = onDevice() ? 'device' : 'server';
+  $('#where').options[1].textContent = canDevice === 'software' ? 'This device (slow, no hardware encoder)' : 'This device';
+  $('#gpuWrap').hidden = !serverGpu || onDevice();
+}
 
 // any change: clamp, redraw, re-plan, autosave
 function changed() {
@@ -547,7 +559,7 @@ let planSeq = 0;
 const updatePlan = debounce(async () => {
   const seq = ++planSeq, el = $('#plan');
   try {
-    const p = await api(`${base}/plan`, { method: 'POST', body: edit });
+    const p = await api(`${base}/plan`, { method: 'POST', body: { ...edit, device: onDevice() } });
     if (seq !== planSeq) return;
     const cap = presets.discord?.cap || 250e6;
     // a fixed size (2-pass) lands close to its target; a quality-based size is only known as an upper bound
@@ -614,15 +626,20 @@ $('#exportDl').onclick = () => runExport(true);
 async function runExport(download) {
   const form = $('#exportForm'), out = $('#result');
   form.disabled = true;
-  out.innerHTML = '<div class="job"><div class="row"><span class="num" id="jobText">starting…</span></div><div class="progress"><div id="jobBar"></div></div></div>';
   try {
-    await api(base, { method: 'PATCH', body: { edit } });
-    const job = await api(`${base}/export`, { method: 'POST', body: edit });
+    const where = await whereToEncode();
+    syncWhere(); updatePlan();
+    out.innerHTML = '<div class="job"><div class="row"><span class="num" id="jobText">starting…</span></div><div class="progress"><div id="jobBar"></div></div></div>';
+    const make = structuredClone(edit);   // the settings as they are now, also when the device takes a while
+    await api(base, { method: 'PATCH', body: { edit: make } });
+    const upload = where === 'device' ? await tryDevice(make) : null;
+    const job = await api(`${base}/export`, { method: 'POST', body: upload ? { ...make, upload } : make });
     const final = await waitJob(job.id, (j) => {
       $('#jobText').textContent = jobText(j);
       $('#jobBar').style.width = `${Math.round(j.progress * 100)}%`;
     });
     if (final.state === 'error') throw new Error(final.error);
+    if (final.redone) toast('The clip from this device had errors, so the server made it again');
     const clip = await api(`/api/clips/${final.clipId}`);
     out.innerHTML = clipCard(clip, true);
     if (download) {
@@ -633,6 +650,21 @@ async function runExport(download) {
   } catch (e) {
     out.innerHTML = `<div class="failed">Export failed: ${esc(e.message)}</div>`;
   } finally { form.disabled = false; }
+}
+
+// The picture encoded and sent by this device: resolves with the upload's id, or null when the server has to do it.
+async function tryDevice(make) {
+  const out = $('#result'), stop = new AbortController();
+  out.querySelector('.job').insertAdjacentHTML('beforeend', '<div class="keep" id="keepOpen"><b>Keep this page open</b><button class="small" type="button" id="useServer">Use the server</button></div>');
+  $('#useServer').onclick = () => stop.abort();
+  video.pause();   // leave the decoder to the encoding
+  try {
+    return await encodeOnDevice(source, make, (text, f) => { $('#jobText').textContent = text; $('#jobBar').style.width = `${Math.round(f * 100)}%`; }, stop.signal);
+  } catch (e) {
+    console.warn('encoding on this device:', e);
+    if (!stop.signal.aborted) toast('This device could not make the clip, so the server does');
+    return null;
+  } finally { $('#keepOpen')?.remove(); $('#jobText').textContent = 'starting…'; $('#jobBar').style.width = '0'; }
 }
 
 // ======================= start =======================
@@ -651,7 +683,9 @@ async function load() {
   }
   const status = await api('/api/status');
   presets = status.presets;
-  $('#gpuWrap').hidden = !status.gpu?.available;
+  serverGpu = !!status.gpu?.available;
+  canDevice = await deviceEncoder();
+  syncWhere();
   gpuDefault = !!status.gpu?.default;
   if (info.width && info.height) video.style.aspectRatio = `${info.width} / ${info.height}`;
   $('#timeTotal').textContent = fmtTime(info.duration);
@@ -715,4 +749,4 @@ load().catch(showError);
 // for troubleshooting from the browser console: clipsDebug()
 window.clipsDebug = () => ({ video: video.currentTime, paused: video.paused, ctx: actx?.state,
   tracks: tracks.map((t, i) => ({ time: t.el.currentTime, paused: t.el.paused, gain: t.gain?.gain.value, drift: +(t.el.currentTime - video.currentTime).toFixed(3) })),
-  master: master?.gain.value, audioSeeks, edit });
+  master: master?.gain.value, audioSeeks, edit, canDevice, lastEncode });

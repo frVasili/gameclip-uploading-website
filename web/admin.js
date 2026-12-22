@@ -1,5 +1,6 @@
 // Account page. Admin: server status and everyone who can sign in. Others: their own account (change name, storage).
 import { api, $, esc, fmtBytes, ago, toast, copy, renderHeader, requireUser, initials, icon, blocks, ask, confirmDialog, promptDialog, menu } from './common.js';
+import { deviceEncoder, encodeChoice, setEncodeChoice } from './device.js';
 
 let me = null, people = new Map();
 
@@ -122,6 +123,14 @@ function userMenu(btn, key) {
   menu(btn, items);
 }
 
+// ---- where this device's clips are encoded (kept in this browser, see device.js) ----
+async function loadEncode() {
+  const enc = await deviceEncoder(), choice = enc && encodeChoice() === 'device' ? 'device' : 'server';
+  $('#encodePanel').hidden = false;
+  for (const b of $('#encodeSeg').children) { const on = b.dataset.encode === choice; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); if (b.dataset.encode === 'device') b.disabled = !enc; }
+  $('#encodeNote').textContent = !enc ? 'This browser cannot encode video' : enc === 'software' ? 'No hardware encoder found: slower than the server' : 'Remembered on this device';
+}
+
 // ---- iPhone shortcut: share a video from Photos straight into your library (POST /api/drop with your key) ----
 let phoneKey = null;
 async function loadPhone(fresh = null) {
@@ -199,6 +208,7 @@ document.addEventListener('click', async (e) => {
   try {
     if (d.copypw) return copy(d.copypw, d.what || 'Password copied');
     if (d.umenu) return userMenu(b, d.umenu);
+    if (d.encode) { setEncodeChoice(d.encode); return await loadEncode(); }
     if (d.phone) return await phoneAction(d.phone);
     if (d.rename) return await rename(d.rename, d.name);
     if (d.revoke) {
@@ -214,5 +224,6 @@ document.addEventListener('click', async (e) => {
   me = user;
   renderHeader(user, siteName, { page: 'admin' });
   load().catch((e) => toast(e.message, true));
+  loadEncode().catch((e) => toast(e.message, true));
   loadPhone().catch((e) => toast(e.message, true));
 })();
