@@ -97,7 +97,7 @@ ADMIN_PASSWORD=devpassword DATA_DIR=./data PORT=8080 node server/index.js
 npm test        # unit tests + an end-to-end test (the end-to-end test needs ffmpeg)
 ```
 
-See [AGENTS.md](AGENTS.md) for how it's put together and [docs/API.md](docs/API.md) for the API.
+See [docs/architecture.md](docs/architecture.md) for how it's put together and [docs/API.md](docs/API.md) for the API.
 
 ## Credits
 
