@@ -1,6 +1,6 @@
 // Account page. Admin: server status and everyone who can sign in. Others: their own account (change name, storage).
 import { api, $, esc, fmtBytes, ago, toast, copy, renderHeader, requireUser, initials, icon, blocks, ask, confirmDialog, promptDialog, menu } from './common.js';
-import { deviceEncoder, encodeChoice, setEncodeChoice } from './device.js';
+import { deviceEncoder, encodeChoice, offerChoice, setEncodeChoice } from './device.js';
 
 let me = null, people = new Map();
 
@@ -226,4 +226,5 @@ document.addEventListener('click', async (e) => {
   load().catch((e) => toast(e.message, true));
   loadEncode().catch((e) => toast(e.message, true));
   loadPhone().catch((e) => toast(e.message, true));
+  offerChoice().then((v) => v && loadEncode(), console.warn);
 })();

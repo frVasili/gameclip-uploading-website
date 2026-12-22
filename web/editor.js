@@ -1,6 +1,6 @@
 // Editor: preview with live audio mixing, waveform timeline with trim handles, export.
 import { api, $, esc, fmtBytes, fmtTime, fmtDuration, parseTime, toast, copy, debounce, sleep, waitJob, jobText, renderHeader, requireUser, icon } from './common.js';
-import { deviceEncoder, encodeChoice, setEncodeChoice, whereToEncode, encodeOnDevice, lastEncode } from './device.js';
+import { deviceEncoder, encodeChoice, setEncodeChoice, offerChoice, encodeOnDevice, lastEncode } from './device.js';
 
 const sid = location.pathname.split('/').pop();
 const base = `/api/sources/${sid}`;
@@ -585,7 +585,7 @@ const updatePlan = debounce(async () => {
 
 // ======================= keyboard =======================
 document.addEventListener('keydown', (e) => {
-  if (e.target.closest?.('input, select, textarea') || e.ctrlKey || e.metaKey || e.altKey || !info || !edit) return;
+  if (e.target.closest?.('input, select, textarea') || e.ctrlKey || e.metaKey || e.altKey || !info || !edit || document.querySelector('dialog[open]')) return;
   const onButton = e.target.closest?.('button, summary, a');
   const step = e.shiftKey ? 1 : 1 / (info.fps || 30);
   const k = e.key.toLowerCase();
@@ -627,12 +627,10 @@ async function runExport(download) {
   const form = $('#exportForm'), out = $('#result');
   form.disabled = true;
   try {
-    const where = await whereToEncode();
-    syncWhere(); updatePlan();
     out.innerHTML = '<div class="job"><div class="row"><span class="num" id="jobText">starting…</span></div><div class="progress"><div id="jobBar"></div></div></div>';
     const make = structuredClone(edit);   // the settings as they are now, also when the device takes a while
     await api(base, { method: 'PATCH', body: { edit: make } });
-    const upload = where === 'device' ? await tryDevice(make) : null;
+    const upload = onDevice() ? await tryDevice(make) : null;
     const job = await api(`${base}/export`, { method: 'POST', body: upload ? { ...make, upload } : make });
     const final = await waitJob(job.id, (j) => {
       $('#jobText').textContent = jobText(j);
@@ -673,6 +671,7 @@ async function load() {
   source = await api(base);
   info = source.info;
   renderHeader(user, siteName, { side: false, title: user.admin && source.owner !== user.id ? `${source.name} (${source.ownerName})` : source.name });
+  offerChoice().then((v) => { if (v) { syncWhere(); if (edit) updatePlan(); } }, console.warn);
   $('#title').placeholder = source.name.replace(/\.[^.]+$/, '');
   while (source.status !== 'ready') {
     if (source.status === 'error') { overlay.innerHTML = `<div class="bad">This video could not be prepared:<br>${esc(source.error)}</div>`; return; }

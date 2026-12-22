@@ -36,14 +36,18 @@
 - `Dockerfile`, `compose.yml`, `examples/`, `.github/workflows/docker.yml` (tests, then multi-arch image to GHCR).
 
 ## Encoding on the visitor's device
-Optional, chosen per device (`localStorage` `clips-encode`; asked at the first export, changed on the account page or under
+Optional, chosen per device (`localStorage` `clips-encode`; asked on every load of a signed-in page until there is an answer, changed on the account page or under
 More options). The browser reads the trimmed part of the recording (`/recording`, Range), decodes and encodes it with WebCodecs
 in a worker, and uploads a silent MP4; the server makes the sound exactly as for its own encodes and joins the two. So no
 browser needs an AAC encoder (Firefox has none, Chromium only on some systems), and leveling and loudness stay the same.
-- Offered (popup) only with a hardware H.264 encoder. With a software one it can still be picked. WebCodecs needs https.
+- The popup (`offerChoice`) recommends the device only with a hardware H.264 encoder, else the server. It is left out where the
+  browser cannot encode at all. Closing it is no answer: exports use the server and it comes back on the next load. It is never
+  on the sign-in, invite and public clip pages. WebCodecs needs https.
 - Any failure, a stall of 45 s, or "Use the server" falls back to the normal export. HDR recordings always use the server.
 - Colours: frames that need a canvas (scaling, rotation, fades, Firefox's BGRX frames) are converted to BT.709 limited range by
   our own code. Given a canvas, Chromium 156 writes full range and Firefox 162 the BT.601 matrix labelled as BT.709.
+- Chromium on AMD under Linux writes the SPS/PPS after the key frame's picture (Chromium issue 574768145), and then fails to make
+  MP4 frames of it. `web/h264.js` takes the raw stream in Chromium and moves them to the MP4 header, whatever the order.
 - The server trusts nothing: codec, profile, size, length and bytes have to match the plan, and the picture is compared with
   the recording at 160 px width, every third frame (whole clip up to 60 s, else 30 windows of 2 s). `LIMITS` in device.js come
   from real clips: undamaged ones scored 0.82 or more in the worst blocks, clips broken by a GPU decoder had dozens of

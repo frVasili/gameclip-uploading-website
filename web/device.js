@@ -17,17 +17,19 @@ export async function deviceEncoder(w = 1920, h = 1080, fps = 60) {
   return (await ok('prefer-hardware')) ? 'hardware' : (await ok('no-preference')) ? 'software' : null;
 }
 
-// Where to encode this time: 'device' or 'server'. Asks once per device, and only when it has a real (hardware) encoder.
-export async function whereToEncode() {
-  const chosen = encodeChoice();
-  if (chosen === 'server') return 'server';
+// The question "where should clips be made?", on every load of a signed-in page until this browser has an answer. Closing it
+// is no answer. Not asked where the browser can't encode at all. Resolves with the new choice, or null.
+export async function offerChoice(show = ask) {
+  if (encodeChoice()) return null;
   const enc = await deviceEncoder();
-  if (!enc) return 'server';
-  if (chosen) return chosen;
-  if (enc !== 'hardware') return 'server';
-  const v = await ask({ title: 'Make clips on this device?', body: '<p>This device can encode clips itself, which is usually faster. Keep the page open until it is done.</p><p>You can change this later on your account page.</p>',
-    actions: [{ label: 'Use the server', value: 'server' }, { label: 'Use this device', value: 'device', kind: 'primary' }] });
-  if (!v) return 'server';   // closed without choosing: ask again next time
+  if (!enc) return null;
+  const fast = enc === 'hardware', better = (v) => ((v === 'device') === fast ? 'primary' : '');
+  const v = await show({ title: 'Where should your clips be made?',
+    body: `<p><b>This device:</b> ${fast ? 'usually faster, but keep the page open until the clip is done.' : 'will likely be slower here, and you have to keep the page open.'}</p>
+      <p><b>The server:</b> ${fast ? 'may take longer, but you can close the page while it works.' : 'recommended. You can close the page while it works.'}</p>
+      <p>You can change this later on your account page.</p>`,
+    actions: [{ label: 'The server', value: 'server', kind: better('server') }, { label: 'This device', value: 'device', kind: better('device') }] });
+  if (!v || encodeChoice()) return null;   // closed, or answered in another tab meanwhile
   setEncodeChoice(v);
   return v;
 }

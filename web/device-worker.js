@@ -3,6 +3,7 @@
 // in:  { url, size, start, dur, w, h, fps, srcFps, kbps, maxBytes, fade: { in, out }, hardware }
 // out: { progress: 0..1 } ... then { blob, frames, secs, hardware } or { error }
 import { Input, CustomSource, ALL_FORMATS, VideoSampleSink, VideoSampleSource, VideoSample, Output, Mp4OutputFormat, StreamTarget, Quality } from './mediabunny.js';
+import { orderedEncoder } from './h264.js';
 
 // The server answers a range with at most 8 MB; a dropped connection is tried again.
 async function readRange(url, start, end) {
@@ -46,6 +47,7 @@ export function toI420(rgba, w, h, out) {
 }
 const BT709 = { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false };
 const FIREFOX = /firefox/i.test(navigator.userAgent);
+if (/chrome\//i.test(navigator.userAgent) && typeof VideoEncoder !== 'undefined') globalThis.VideoEncoder = orderedEncoder(VideoEncoder);   // see h264.js
 
 async function encode(job, kbps, bitrateMode) {
   const { url, size, start, dur, w, h, fps, fade } = job;

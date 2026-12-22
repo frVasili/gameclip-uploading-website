@@ -1,5 +1,6 @@
 // Home page: sign in, upload recordings (in resumable pieces), list clips and recordings.
 import { api, $, esc, fmtBytes, fmtDuration, ago, toast, copy, jobText, renderHeader, ownerTag, sleep, icon, ask, confirmDialog, promptDialog, menu, blocks, play, calm, putPiece, stayAwake } from './common.js';
+import { offerChoice } from './device.js';
 
 let me = null, status = null, pollTimer = null, ownerFilter = '';
 
@@ -28,6 +29,7 @@ async function start() {
     }
   }
   refresh();
+  offerChoice().catch(console.warn);
 }
 $('#loginForm').onsubmit = async (e) => {
   e.preventDefault();
