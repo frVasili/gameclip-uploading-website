@@ -47,7 +47,7 @@ export function toI420(rgba, w, h, out) {
 const BT709 = { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false };
 const FIREFOX = /firefox/i.test(navigator.userAgent);
 
-async function encode(job, kbps) {
+async function encode(job, kbps, bitrateMode) {
   const { url, size, start, dur, w, h, fps, fade } = job;
   const input = new Input({ formats: ALL_FORMATS, source: new CustomSource({ getSize: () => size, read: (a, b) => readRange(url, a, b), prefetchProfile: 'network', maxCacheSize: 48 * 1024 * 1024 }) });
   // the file goes into Blobs as it grows: browsers can keep those on disk
@@ -61,7 +61,7 @@ async function encode(job, kbps) {
     const zero = await input.getFirstTimestamp();   // times in the editor and in ffmpeg count from here
     const t0 = zero + start, t1 = t0 + dur;
 
-    const source = new VideoSampleSource({ codec: 'avc', quality: new Quality({ bitrate: kbps * 1000, bitrateMode: 'variable' }), keyFrameInterval: 2,
+    const source = new VideoSampleSource({ codec: 'avc', quality: new Quality({ bitrate: kbps * 1000, bitrateMode }), keyFrameInterval: 2,
       latencyMode: 'quality', hardwareAcceleration: job.hardware ? 'prefer-hardware' : 'no-preference' });
     output.addVideoTrack(source, { frameRate: fps });
     await output.start();
@@ -113,10 +113,20 @@ async function encode(job, kbps) {
 onmessage = async ({ data: job }) => {
   const began = performance.now();
   try {
-    let r = await encode(job, job.kbps);
-    // hardware encoders can miss their target: once more, tighter, instead of handing over a clip that is too big
-    if (job.maxBytes && r.blob.size > job.maxBytes) r = await encode(job, Math.max(100, Math.floor((job.kbps * 0.94 * job.maxBytes) / r.blob.size)));
-    if (job.maxBytes && r.blob.size > job.maxBytes) throw new Error('the clip came out too big');
+    let r, kbps = job.kbps;
+    const tries = [];
+    // Encoders can miss their target, so a clip with a size limit gets up to three tries, each aimed lower by what the
+    // last one was over. A constant bitrate keeps closer to it than a variable one.
+    for (;;) {
+      r = await encode(job, kbps, tries.length ? 'constant' : 'variable');
+      tries.push({ kbps, bytes: r.blob.size });
+      if (!job.maxBytes || r.blob.size <= job.maxBytes) break;
+      // (some hardly get smaller however low they aim, e.g. Chromium's software encoder: stop at once then)
+      const [was, now] = tries.slice(-2), stuck = now && 1 - now.bytes / was.bytes < (1 - now.kbps / was.kbps) / 2;
+      if (stuck || tries.length === 3) throw new Error(`the clip came out too big (${tries.map((t) => `${t.kbps} kbps: ${t.bytes}`).join(', ')}, limit ${job.maxBytes})`);
+      kbps = Math.max(100, Math.floor((kbps * 0.94 * job.maxBytes) / r.blob.size));
+    }
+    r.tries = tries;
     postMessage({ ...r, secs: (performance.now() - began) / 1000 });
   } catch (e) { postMessage({ error: String(e?.message || e) }); }
 };

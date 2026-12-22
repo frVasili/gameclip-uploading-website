@@ -97,7 +97,7 @@ export async function encodeOnDevice(source, edit, onProgress, signal) {
       const secs = (performance.now() - began) / 1000;
       onProgress(`encoding on this device ${Math.round(f * 100)}%${secs > 4 && f > 0.03 ? ` · ${fmtDuration((secs / f) * (1 - f))} left` : ''}`, f * 0.85);
     }, signal);
-    lastEncode = { secs: r.secs, frames: r.frames, bytes: r.blob.size, encoder: enc };
+    lastEncode = { secs: r.secs, frames: r.frames, bytes: r.blob.size, encoder: enc, tries: r.tries };
     return await uploadPicture(r.blob, (f) => onProgress(`sending ${Math.round(f * 100)}%`, 0.85 + f * 0.1), signal);
   } finally { removeEventListener('beforeunload', warn); document.removeEventListener('visibilitychange', awake); stayAwake(false); }
 }
