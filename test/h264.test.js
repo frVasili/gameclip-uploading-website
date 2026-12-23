@@ -26,6 +26,10 @@ test('SPS and PPS go to the header and out of the frames, before or after the pi
   }
   assert.throws(() => toMp4()(annexB(IDR)), /no SPS/);
 });
+test('padding that only fills up a bitrate is left out', () => {
+  const convert = toMp4();
+  assert.deepEqual([...convert(annexB(SPS, PPS, IDR, [12, 255, 255, 128])).data], sizes(IDR)); assert.equal(convert.filler, 8);
+});
 test('the wrapped encoder asks for the raw stream and passes on MP4 frames, or an error', () => {
   let config, inner; const got = [], errors = [];
   globalThis.EncodedVideoChunk = class { constructor(o) { Object.assign(this, o); } };

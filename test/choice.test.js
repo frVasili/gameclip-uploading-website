@@ -7,6 +7,7 @@ let store, encoder;   // encoder: 'hardware', 'software' or null (cannot encode)
 globalThis.localStorage = { getItem: (k) => store.get(k) ?? null, setItem: (k, v) => store.set(k, String(v)) };
 Object.assign(globalThis, { VideoDecoder: class {}, OffscreenCanvas: class {}, Worker: class {} });
 globalThis.VideoEncoder = { isConfigSupported: async (c) => ({ supported: encoder === 'hardware' || (encoder === 'software' && c.hardwareAcceleration !== 'prefer-hardware') }) };
+Object.defineProperty(globalThis, 'navigator', { value: { userAgent: 'Mozilla/5.0 (X11; Linux x86_64) Chrome/159.0.0.0' }, configurable: true });
 const { offerChoice, encodeChoice, setEncodeChoice } = await import('../web/device.js');
 
 // one page load where the person answers `answer` (null: closes the box); returns the box shown, or null

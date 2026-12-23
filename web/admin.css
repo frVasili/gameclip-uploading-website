@@ -81,3 +81,4 @@ ol.steps .sval { margin-top: 6px; }
   table.users td.r { padding-left: 0; }
   .secret .sval { flex-wrap: wrap; }
 }
+.report { max-height: 50vh; overflow: auto; margin: 0; padding: 8px; font-size: 11px; white-space: pre-wrap; background: #fff; border: 1px solid #b5b5b5; border-radius: 4px; }

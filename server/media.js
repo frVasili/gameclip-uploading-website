@@ -163,7 +163,7 @@ export async function probe(file) {
   }));
   return {
     duration, width, height, fps: Math.round(parseRate(v.avg_frame_rate) || parseRate(v.r_frame_rate) || 30),
-    vcodec: v.codec_name, vprofile: v.profile || '', vtag: v.codec_tag_string || '', pixFmt: v.pix_fmt, container: j.format?.format_name, bitrate: Number(j.format?.bit_rate || 0),
+    vcodec: v.codec_name, vprofile: v.profile || '', vlevel: v.level || 0, vtag: v.codec_tag_string || '', pixFmt: v.pix_fmt, container: j.format?.format_name, bitrate: Number(j.format?.bit_rate || 0),
     rotation: rot,   // phones store upright videos sideways plus this; ffmpeg turns them only when the CPU decodes
     color: { trc: v.color_transfer || '', primaries: v.color_primaries || '', matrix: v.color_space || '', range: v.color_range || '' },
     audio,
@@ -445,8 +445,8 @@ export async function makeAudio(src, info, edit, p, outFile) {
 }
 
 // Copies the finished video and audio into the final file, fast start for the web.
-export const join = (video, audio, edit, p, outFile) => run(FFMPEG, ['-hide_banner', '-nostdin', '-y', '-v', 'error', ...SAFE, '-i', video, ...(p.activeTracks.length ? ['-i', audio] : []),
-  '-map', '0:v:0', ...(p.activeTracks.length ? ['-map', '1:a:0'] : []), '-c', 'copy',
+export const join = (video, audio, edit, p, outFile, fix = []) => run(FFMPEG, ['-hide_banner', '-nostdin', '-y', '-v', 'error', ...SAFE, '-i', video, ...(p.activeTracks.length ? ['-i', audio] : []),
+  '-map', '0:v:0', ...(p.activeTracks.length ? ['-map', '1:a:0'] : []), '-c', 'copy', ...fix,
   '-map_metadata', '-1', '-map_chapters', '-1', '-metadata', `title=${(edit.title || '').slice(0, 200)}`, '-movflags', '+faststart', outFile]);
 
 export async function render(src, info, edit, outFile, tmpDir, onProgress = () => {}) {

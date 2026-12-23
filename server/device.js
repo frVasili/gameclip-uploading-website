@@ -125,8 +125,14 @@ export async function checkDeviceVideo(src, info, edit, p, file) {
   if (!total || c.missing > Math.max(2, total * 0.01)) throw new Error(`${c.missing} of ${total} compared frames are missing`);
   if (c.bad > LIMITS.bad) throw new Error(`the picture is damaged: ${c.bad} of ${total} compared frames differ from the recording (worst ${c.worst.toFixed(2)})`);
   if (c.luma > LIMITS.luma || c.chroma > LIMITS.chroma) throw new Error(`the colours are off (${c.luma.toFixed(1)}, ${c.chroma.toFixed(1)})`);
-  return c;
+  return { ...c, level: v.vlevel };
 }
+
+// What the picture says about itself, put right: an encoder told 30 fps (see findEncoder in web/device.js) writes that and a level
+// for it into the stream. Players go by the MP4's times, but hardware ones may trust the level.
+const LEVELS = [[1620, 40500, 30], [3600, 108000, 31], [5120, 216000, 32], [8192, 245760, 40], [8704, 522240, 42], [22080, 589824, 50], [36864, 983040, 51], [Infinity, Infinity, 52]];
+export const h264Level = (w, h, fps) => { const mb = Math.ceil(w / 16) * Math.ceil(h / 16); return LEVELS.find((l) => mb <= l[0] && mb * fps <= l[1])[2]; };
+const honest = (p, level) => ['-bsf:v', `h264_metadata=tick_rate=${p.fps * 2}:level=${Math.max(level, h264Level(p.w, p.h, p.fps))}`];
 
 // What a device can't do right: HDR has to be tone mapped, and browsers each do that their own way. (Recordings probed
 // before colour was stored: 10-bit might be HDR.)
@@ -142,7 +148,8 @@ export async function finishDeviceClip(src, info, edit, file, outFile, tmpDir, o
     const [check, sound] = await Promise.allSettled([checkDeviceVideo(src, info, edit, p, file), makeAudio(src, info, edit, p, tmpA)]);
     for (const r of [check, sound]) if (r.status === 'rejected') throw r.reason;
     onProgress(0.9);
-    await join(file, tmpA, edit, p, outFile);
+    await join(file, tmpA, edit, p, outFile, honest(p, check.value.level))
+      .catch((e) => { console.warn('stream details left as they were:', e.message); return join(file, tmpA, edit, p, outFile); });
     const bytes = fs.statSync(outFile).size;
     if (p.cap && bytes > p.cap) throw new Error('over the size limit');
     onProgress(1);

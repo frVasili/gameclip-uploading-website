@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 process.env.DATA_DIR = (await import('node:fs')).mkdtempSync((await import('node:os')).tmpdir() + '/clips-test-');
 process.env.ADMIN_PASSWORD ||= 'unit-test-password';
-const { likeness, checkWindows, deviceCan, LIMITS } = await import('../server/device.js');
+const { likeness, checkWindows, deviceCan, h264Level, LIMITS } = await import('../server/device.js');
 
 const W = 160, H = 90;
 const frame = (fn) => { const b = Buffer.alloc(W * H * 1.5, 128); for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) b[y * W + x] = fn(x, y); return b; };
@@ -30,4 +30,7 @@ test('HDR is left to the server, also when an old recording has no stored colour
   assert.equal(deviceCan({ pixFmt: 'yuv420p10le' }), false);
   assert.equal(deviceCan({ pixFmt: 'yuv420p' }), true);
   assert.equal(deviceCan({ color: { trc: 'bt709' }, pixFmt: 'yuv420p' }), true);
+});
+test('the lowest H.264 level a size and frame rate fit in', () => {
+  assert.deepEqual([[1920, 1080, 30], [1920, 1080, 60], [1280, 720, 30], [1280, 720, 60], [608, 1080, 60], [2560, 1440, 60], [3840, 2160, 60]].map((a) => h264Level(...a)), [40, 42, 31, 32, 32, 51, 52]);
 });

@@ -18,11 +18,11 @@ const PARTS = { 7: 'sps', 8: 'pps' };
 // Turns encoded frames into MP4 samples: convert(bytes) -> { data, description? } (description, the avcC, with the first)
 export function toMp4() {
   let sets = null;
-  return (bytes) => {
+  const convert = (bytes) => {
     const units = nalUnits(bytes), found = { sps: [], pps: [] }, frame = [];
     for (const u of units) {
       const type = u[0] & 31, kind = PARTS[type];
-      if (!kind) { if (type !== 9) frame.push(u); }   // 9: a mark between frames, not used in MP4
+      if (!kind) { if (type === 12) convert.filler += u.length + 4; else if (type !== 9) frame.push(u); }   // 9: a mark between frames, not used in MP4. 12: padding to reach a bitrate
       else if (!found[kind].some((x) => same(x, u))) found[kind].push(u.slice());
     }
     if (!frame.length) throw new Error('the encoder sent a frame without a picture');
@@ -40,10 +40,17 @@ export function toMp4() {
     for (const u of frame) { view.setUint32(at, u.length); out.data.set(u, at + 4); at += 4 + u.length; }
     return out;
   };
+  convert.filler = 0;   // bytes of padding left out
+  return convert;
 }
 
-// A VideoEncoder that does this for H.264 and otherwise behaves like the browser's own
-export const orderedEncoder = (Base) => class extends Base {
+// An encoder told 30 fps that gets 60 spends its bits per frame as if there were 30 a second: twice the bitrate. So it is asked for
+// half. Only the encoder's settings change, not the frames' times.
+export const slower = (config, fps) => (fps && config.framerate > fps ? { ...config, framerate: fps, bitrate: Math.round((config.bitrate * fps) / config.framerate) } : config);
+
+// A VideoEncoder that does this for H.264, with settings changed by `adjust` (config -> config), and otherwise behaves like the browser's own
+export const orderedEncoder = (Base, adjust = (c) => c) => class extends Base {
+  static isConfigSupported(config) { return super.isConfigSupported(adjust(config)); }
   constructor({ output, error }) {
     let convert = null, failed = false;
     super({ error, output: (chunk, meta) => {
@@ -59,7 +66,8 @@ export const orderedEncoder = (Base) => class extends Base {
   }
   configure(config) {
     const h264 = config.codec.startsWith('avc1');
-    this.setConvert(h264 ? toMp4() : null);
+    config = adjust(config);
+    this.convert = h264 ? toMp4() : null; this.setConvert(this.convert);
     super.configure(h264 ? { ...config, avc: { format: 'annexb' } } : config);
   }
 };

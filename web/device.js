@@ -9,13 +9,37 @@ export const setEncodeChoice = (v) => localStorage.setItem(KEY, v);
 // H.264 High at the level this size needs
 const level = (w, h, fps) => { const mb = Math.ceil(w / 16) * Math.ceil(h / 16), rate = mb * fps;
   return mb <= 3600 && rate <= 108000 ? '1f' : mb <= 8192 && rate <= 245760 ? '28' : mb <= 8704 && rate <= 522240 ? '2a' : mb <= 36864 && rate <= 983040 ? '33' : '34'; };
-// 'hardware', 'software' (works, but slower and not as good as the server) or null. WebCodecs needs https.
-export async function deviceEncoder(w = 1920, h = 1080, fps = 60) {
-  if (typeof VideoEncoder === 'undefined' || typeof VideoDecoder === 'undefined' || typeof OffscreenCanvas === 'undefined' || typeof Worker === 'undefined') return null;
-  const ok = (hardwareAcceleration) => VideoEncoder.isConfigSupported({ codec: `avc1.6400${level(w, h, fps)}`, width: w, height: h, bitrate: 8e6, framerate: fps, hardwareAcceleration, avc: { format: 'avc' } })
-    .then((r) => !!r.supported, () => false);
-  return (await ok('prefer-hardware')) ? 'hardware' : (await ok('no-preference')) ? 'software' : null;
+const CHROMIUM = /chrome\//i.test(globalThis.navigator?.userAgent || '');
+
+// The encoder for a clip of this size: { kind: 'hardware' or 'software', hardware, codec, mode, fps }, or null. `fps` is what the
+// encoder is told. Chromium on Linux (VA-API) says its hardware does at most 30 fps, whatever the card can do (a made-up limit,
+// media/gpu/vaapi/vaapi_wrapper.cc), so there it is told 30 and device-worker.js lowers the bitrate to match. WebCodecs needs https.
+export let tried = [];   // what the last look came to, for the report
+export async function findEncoder(w = 1920, h = 1080, fps = 60, kbps = 8000) {
+  const list = [], done = (r) => { tried = list; return r; };
+  if (typeof VideoEncoder === 'undefined' || typeof VideoDecoder === 'undefined' || typeof OffscreenCanvas === 'undefined' || typeof Worker === 'undefined') {
+    list.push({ error: 'no WebCodecs in this browser' }); return done(null);
+  }
+  const codec = `avc1.6400${level(w, h, fps)}`;
+  const ways = [[true, fps, 'variable'], [true, fps, 'constant'], ...(CHROMIUM && fps > 30 ? [[true, 30, 'variable'], [true, 30, 'constant']] : []), [false, fps, 'variable']];
+  for (const [hardware, told, mode] of ways) {
+    const config = { codec, width: w, height: h, bitrate: Math.round((kbps * 1000 * told) / fps), bitrateMode: mode, framerate: told, latencyMode: 'quality',
+      hardwareAcceleration: hardware ? 'prefer-hardware' : 'no-preference', avc: { format: CHROMIUM ? 'annexb' : 'avc' } };
+    const r = await VideoEncoder.isConfigSupported(config).then((x) => ({ supported: !!x.supported }), (e) => ({ supported: false, error: String(e?.message || e) }));
+    list.push({ ...config, ...r });
+    if (r.supported) return done({ kind: hardware ? 'hardware' : 'software', hardware, codec, mode, fps: told });
+  }
+  return done(null);
 }
+// 'hardware', 'software' (works, but slower and not as good as the server) or null
+export const deviceEncoder = async (...size) => (await findEncoder(...size))?.kind ?? null;
+
+// How the last clip on this device went, also after a reload
+const LAST = 'clips-last-encode';
+export const lastEncode = () => { try { return JSON.parse(localStorage.getItem(LAST)); } catch { return null; } };
+export const noteEncode = (o) => { try { localStorage.setItem(LAST, JSON.stringify(o)); } catch { /* storage full or off */ } };
+// Everything needed to see why a device does or does not encode (account page: Details; console: clipsDebug())
+export const encodeReport = async () => { const found = await findEncoder(); return { browser: navigator.userAgent, choice: encodeChoice(), found, tried, lastEncode: lastEncode() }; };
 
 // The question "where should clips be made?", on every load of a signed-in page until this browser has an answer. Closing it
 // is no answer. Not asked where the browser can't encode at all. Resolves with the new choice, or null.
@@ -86,21 +110,23 @@ export async function encodeOnDevice(source, edit, onProgress, signal) {
   const base = `/api/sources/${source.id}`, info = source.info;
   const p = await api(`${base}/plan`, { method: 'POST', body: { ...edit, device: true } });
   if (!p.deviceKbps) throw new Error('this recording is HDR');
-  const enc = await deviceEncoder(p.w, p.h, p.fps);
-  if (!enc) throw new Error('this browser cannot encode a clip of this size');
+  const enc = await findEncoder(p.w, p.h, p.fps, p.deviceKbps);
+  const note = { at: new Date().toISOString(), size: `${p.w}x${p.h}`, fps: p.fps, secs: p.dur, kbps: p.deviceKbps, encoder: enc };
+  const failed = (e) => { noteEncode({ ...note, error: e.message }); throw e; };
+  if (!enc) failed(new Error('this browser cannot encode a clip of this size'));
   const warn = (e) => { e.preventDefault(); e.returnValue = ''; };
   const awake = () => stayAwake(true);
   addEventListener('beforeunload', warn); document.addEventListener('visibilitychange', awake); awake();
   try {
     const began = performance.now();
     const r = await runWorker({ url: new URL(`${base}/recording`, location.href).href, size: source.size, start: edit.start, dur: p.dur, w: p.w, h: p.h, fps: p.fps, srcFps: info.fps || 30,
-      kbps: p.deviceKbps, maxBytes: p.cap ? Math.floor(p.cap * 0.98 - p.audioKbps * 125 * p.dur) : 0, hardware: enc === 'hardware',
+      kbps: p.deviceKbps, maxBytes: p.cap ? Math.floor(p.cap * 0.98 - p.audioKbps * 125 * p.dur) : 0,
+      enc,
       fade: edit.videoFade ? { in: edit.fadeIn, out: edit.fadeOut } : { in: 0, out: 0 } }, (f) => {
       const secs = (performance.now() - began) / 1000;
       onProgress(`encoding on this device ${Math.round(f * 100)}%${secs > 4 && f > 0.03 ? ` · ${fmtDuration((secs / f) * (1 - f))} left` : ''}`, f * 0.85);
     }, signal);
-    lastEncode = { secs: r.secs, frames: r.frames, bytes: r.blob.size, encoder: enc, tries: r.tries };
+    noteEncode({ ...note, took: r.secs, frames: r.frames, bytes: r.blob.size, gotKbps: Math.round(r.blob.size / 125 / p.dur), config: r.config, filler: r.filler, tries: r.tries });
     return await uploadPicture(r.blob, (f) => onProgress(`sending ${Math.round(f * 100)}%`, 0.85 + f * 0.1), signal);
-  } finally { removeEventListener('beforeunload', warn); document.removeEventListener('visibilitychange', awake); stayAwake(false); }
+  } catch (e) { return failed(e); } finally { removeEventListener('beforeunload', warn); document.removeEventListener('visibilitychange', awake); stayAwake(false); }
 }
-export let lastEncode = null;   // for clipsDebug()

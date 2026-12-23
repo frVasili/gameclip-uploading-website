@@ -1,6 +1,6 @@
 // Editor: preview with live audio mixing, waveform timeline with trim handles, export.
 import { api, $, esc, fmtBytes, fmtTime, fmtDuration, parseTime, toast, copy, debounce, sleep, waitJob, jobText, renderHeader, requireUser, icon } from './common.js';
-import { deviceEncoder, encodeChoice, setEncodeChoice, offerChoice, encodeOnDevice, lastEncode } from './device.js';
+import { deviceEncoder, encodeReport, noteEncode, encodeChoice, setEncodeChoice, offerChoice, encodeOnDevice, lastEncode } from './device.js';
 
 const sid = location.pathname.split('/').pop();
 const base = `/api/sources/${sid}`;
@@ -637,6 +637,7 @@ async function runExport(download) {
       $('#jobBar').style.width = `${Math.round(j.progress * 100)}%`;
     });
     if (final.state === 'error') throw new Error(final.error);
+    if (upload && lastEncode()) noteEncode({ ...lastEncode(), server: final.redone ? 'found errors and made it again' : 'accepted' });
     if (final.redone) toast('The clip from this device had errors, so the server made it again');
     const clip = await api(`/api/clips/${final.clipId}`);
     out.innerHTML = clipCard(clip, true);
@@ -746,6 +747,6 @@ function showError(e) {
 load().catch(showError);
 
 // for troubleshooting from the browser console: clipsDebug()
-window.clipsDebug = () => ({ video: video.currentTime, paused: video.paused, ctx: actx?.state,
+window.clipsDebug = async () => ({ encoding: await encodeReport(), video: video.currentTime, paused: video.paused, ctx: actx?.state,
   tracks: tracks.map((t, i) => ({ time: t.el.currentTime, paused: t.el.paused, gain: t.gain?.gain.value, drift: +(t.el.currentTime - video.currentTime).toFixed(3) })),
-  master: master?.gain.value, audioSeeks, edit, canDevice, lastEncode });
+  master: master?.gain.value, audioSeeks, edit });

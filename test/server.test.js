@@ -237,6 +237,14 @@ test('a clip encoded by the visitor\'s device: used when it matches the recordin
   assert.equal(good.redone, false); assert.equal(good.clip.device, true);
   const pr = spawnSync('ffprobe', ['-v', 'error', '-show_entries', 'stream=codec_type', '-of', 'json', `${BASE}/${good.clip.id}.mp4`], { encoding: 'utf8' });
   assert.deepEqual(JSON.parse(pr.stdout).streams.map((x) => x.codec_type).sort(), ['audio', 'video'], 'the server added the sound');
+  // an encoder told 15 fps for a 30 fps clip says so inside the stream, with too low a level: put right, frames untouched
+  const lied = await make(await picture(alex, 'd-lied.mp4', '', '-b:v', '900k', '-maxrate', '900k', '-bufsize', '900k', '-x264-params', 'nal-hrd=vbr:force-cfr=1', '-bsf:v', 'h264_metadata=tick_rate=30:level=12'));
+  assert.equal(lied.redone, false);
+  const lf = path.join(dir, 'lied-out.mp4');
+  fs.writeFileSync(lf, Buffer.from(await (await fetch(`${BASE}/${lied.clip.id}.mp4`)).arrayBuffer()));
+  const li = spawnSync('ffmpeg', ['-v', 'trace', '-i', lf, '-map', '0:v', '-c', 'copy', '-bsf:v', 'trace_headers', '-frames:v', '1', '-f', 'null', '-'], { encoding: 'utf8', maxBuffer: 1e9 }).stderr;
+  const field = (n) => Number(li.match(new RegExp(`${n} .*= (\\d+)`))?.[1]);
+  assert.equal(field('time_scale') / field('num_units_in_tick'), 60); assert.ok(field('level_idc') >= 22);
   const damaged = await make(await picture(alex, 'd-bad.mp4', ",drawbox=x=100:y=80:w=260:h=180:color=gray:t=fill:enable='between(t,1,1.5)'"));
   assert.equal(damaged.redone, true, 'grey blocks for half a second are noticed'); assert.equal(damaged.clip.device, false);
   assert.equal((await make(await picture(alex, 'd-size.mp4', ',scale=320:180'))).redone, true, 'wrong size');

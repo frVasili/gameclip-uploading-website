@@ -48,6 +48,11 @@ browser needs an AAC encoder (Firefox has none, Chromium only on some systems), 
   our own code. Given a canvas, Chromium 156 writes full range and Firefox 162 the BT.601 matrix labelled as BT.709.
 - Chromium on AMD under Linux writes the SPS/PPS after the key frame's picture (Chromium issue 574768145), and then fails to make
   MP4 frames of it. `web/h264.js` takes the raw stream in Chromium and moves them to the MP4 header, whatever the order.
+- Chromium on Linux (VA-API) reports at most 30 fps for every hardware encoder (a placeholder in `vaapi_wrapper.cc`; no frame rate
+  counts as 30), so a 60 fps clip looked like "no hardware". `findEncoder` then asks again with 30; the encoder is told 30 fps and
+  30/fps of the bitrate, because it spends bitrate / 30 on every frame. The frames keep their real times. The server corrects the
+  frame rate and level written inside the H.264 stream when it adds the sound.
+- "Details" on the account page (and `clipsDebug()`) shows every setting that was tried and how the last clip went.
 - The server trusts nothing: codec, profile, size, length and bytes have to match the plan, and the picture is compared with
   the recording at 160 px width, every third frame (whole clip up to 60 s, else 30 windows of 2 s). `LIMITS` in device.js come
   from real clips: undamaged ones scored 0.82 or more in the worst blocks, clips broken by a GPU decoder had dozens of

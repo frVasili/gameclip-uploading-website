@@ -1,9 +1,9 @@
 // Encodes a clip's picture in the browser (WebCodecs), away from the page so it stays smooth. Reads only the needed
 // parts of the recording from the server, and answers with a silent H.264 MP4; the server adds the sound.
-// in:  { url, size, start, dur, w, h, fps, srcFps, kbps, maxBytes, fade: { in, out }, hardware }
-// out: { progress: 0..1 } ... then { blob, frames, secs, hardware } or { error }
+// in:  { url, size, start, dur, w, h, fps, srcFps, kbps, maxBytes, fade: { in, out }, enc }  (enc: from findEncoder in device.js)
+// out: { progress: 0..1 } ... then { blob, frames, secs, tries, config, filler } or { error }
 import { Input, CustomSource, ALL_FORMATS, VideoSampleSink, VideoSampleSource, VideoSample, Output, Mp4OutputFormat, StreamTarget, Quality } from './mediabunny.js';
-import { orderedEncoder } from './h264.js';
+import { orderedEncoder, slower } from './h264.js';
 
 // The server answers a range with at most 8 MB; a dropped connection is tried again.
 async function readRange(url, start, end) {
@@ -47,7 +47,11 @@ export function toI420(rgba, w, h, out) {
 }
 const BT709 = { primaries: 'bt709', transfer: 'bt709', matrix: 'bt709', fullRange: false };
 const FIREFOX = /firefox/i.test(navigator.userAgent);
-if (/chrome\//i.test(navigator.userAgent) && typeof VideoEncoder !== 'undefined') globalThis.VideoEncoder = orderedEncoder(VideoEncoder);   // see h264.js
+let told = 0, current = null, used = null;
+const tell = (config) => (used = slower(config, told));
+if (/chrome\//i.test(navigator.userAgent) && typeof VideoEncoder !== 'undefined') globalThis.VideoEncoder = class extends orderedEncoder(VideoEncoder, tell) {   // see h264.js
+  configure(config) { super.configure(config); current = this; }
+};
 
 async function encode(job, kbps, bitrateMode) {
   const { url, size, start, dur, w, h, fps, fade } = job;
@@ -63,8 +67,8 @@ async function encode(job, kbps, bitrateMode) {
     const zero = await input.getFirstTimestamp();   // times in the editor and in ffmpeg count from here
     const t0 = zero + start, t1 = t0 + dur;
 
-    const source = new VideoSampleSource({ codec: 'avc', quality: new Quality({ bitrate: kbps * 1000, bitrateMode }), keyFrameInterval: 2,
-      latencyMode: 'quality', hardwareAcceleration: job.hardware ? 'prefer-hardware' : 'no-preference' });
+    const source = new VideoSampleSource({ codec: 'avc', quality: new Quality({ bitrate: kbps * 1000, bitrateMode }), keyFrameInterval: 2, fullCodecString: job.enc.codec,
+      latencyMode: 'quality', hardwareAcceleration: job.enc.hardware ? 'prefer-hardware' : 'no-preference' });
     output.addVideoTrack(source, { frameRate: fps });
     await output.start();
 
@@ -114,13 +118,14 @@ async function encode(job, kbps, bitrateMode) {
 
 onmessage = async ({ data: job }) => {
   const began = performance.now();
+  told = job.enc.fps;
   try {
     let r, kbps = job.kbps;
     const tries = [];
     // Encoders can miss their target, so a clip with a size limit gets up to three tries, each aimed lower by what the
     // last one was over. A constant bitrate keeps closer to it than a variable one.
     for (;;) {
-      r = await encode(job, kbps, tries.length ? 'constant' : 'variable');
+      r = await encode(job, kbps, tries.length ? 'constant' : job.enc.mode);
       tries.push({ kbps, bytes: r.blob.size });
       if (!job.maxBytes || r.blob.size <= job.maxBytes) break;
       // (some hardly get smaller however low they aim, e.g. Chromium's software encoder: stop at once then)
@@ -128,7 +133,8 @@ onmessage = async ({ data: job }) => {
       if (stuck || tries.length === 3) throw new Error(`the clip came out too big (${tries.map((t) => `${t.kbps} kbps: ${t.bytes}`).join(', ')}, limit ${job.maxBytes})`);
       kbps = Math.max(100, Math.floor((kbps * 0.94 * job.maxBytes) / r.blob.size));
     }
-    r.tries = tries;
+    if (used) { const { codec, bitrate, bitrateMode, framerate, hardwareAcceleration } = used; r.config = { codec, bitrate, bitrateMode, framerate, hardwareAcceleration }; }
+    r.tries = tries; r.filler = current?.convert?.filler;
     postMessage({ ...r, secs: (performance.now() - began) / 1000 });
   } catch (e) { postMessage({ error: String(e?.message || e) }); }
 };

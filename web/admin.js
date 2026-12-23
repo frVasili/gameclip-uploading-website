@@ -1,6 +1,6 @@
 // Account page. Admin: server status and everyone who can sign in. Others: their own account (change name, storage).
 import { api, $, esc, fmtBytes, ago, toast, copy, renderHeader, requireUser, initials, icon, blocks, ask, confirmDialog, promptDialog, menu } from './common.js';
-import { deviceEncoder, encodeChoice, offerChoice, setEncodeChoice } from './device.js';
+import { deviceEncoder, encodeReport, encodeChoice, offerChoice, setEncodeChoice } from './device.js';
 
 let me = null, people = new Map();
 
@@ -124,11 +124,15 @@ function userMenu(btn, key) {
 }
 
 // ---- where this device's clips are encoded (kept in this browser, see device.js) ----
+async function encodeDetails() {
+  const text = JSON.stringify(await encodeReport(), null, 1);
+  if (await ask({ title: 'Encoding on this device', body: `<pre class="report">${esc(text)}</pre>`, actions: [{ label: 'Close', value: null }, { label: 'Copy', value: true, kind: 'primary' }] })) copy(text, 'Copied');
+}
 async function loadEncode() {
   const enc = await deviceEncoder(), choice = enc && encodeChoice() === 'device' ? 'device' : 'server';
   $('#encodePanel').hidden = false;
   for (const b of $('#encodeSeg').children) { const on = b.dataset.encode === choice; b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); if (b.dataset.encode === 'device') b.disabled = !enc; }
-  $('#encodeNote').textContent = !enc ? 'This browser cannot encode video' : enc === 'software' ? 'No hardware encoder found: slower than the server' : 'Remembered on this device';
+  $('#encodeNote').textContent = !enc ? 'This browser cannot encode video' : enc === 'software' ? 'No hardware encoder found: slower than the server' : choice === 'device' ? 'Using the hardware encoder' : 'Hardware encoder found: usually faster than the server';
 }
 
 // ---- iPhone shortcut: share a video from Photos straight into your library (POST /api/drop with your key) ----
@@ -208,6 +212,7 @@ document.addEventListener('click', async (e) => {
   try {
     if (d.copypw) return copy(d.copypw, d.what || 'Password copied');
     if (d.umenu) return userMenu(b, d.umenu);
+    if (b.id === 'encodeDetails') return await encodeDetails();
     if (d.encode) { setEncodeChoice(d.encode); return await loadEncode(); }
     if (d.phone) return await phoneAction(d.phone);
     if (d.rename) return await rename(d.rename, d.name);
@@ -219,6 +224,7 @@ document.addEventListener('click', async (e) => {
   } catch (ex) { toast(ex.message, true); }
 });
 
+window.clipsDebug = encodeReport;
 (async () => {
   const { user, siteName } = await requireUser();
   me = user;
