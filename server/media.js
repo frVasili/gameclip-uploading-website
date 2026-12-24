@@ -4,8 +4,8 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import crypto from 'node:crypto';
 import { config } from './config.js';
+import { peaksFrom, writePeaksFile } from './peaks.js';
 
 export const FFMPEG = process.env.FFMPEG || 'ffmpeg';
 const FFPROBE = process.env.FFPROBE || 'ffprobe';
@@ -84,7 +84,8 @@ export async function makeLeveledPreview(src, stream, level, outFile) {
   const tmp = `${outFile}.tmp.m4a`;
   await run(FFMPEG, ['-hide_banner', '-nostdin', '-y', '-v', 'error', ...SAFE, '-i', src, '-map', `0:a:${stream}`, '-vn', '-sn',
     '-af', `${trackPrep}${levelFilter(level)}`, '-c:a', 'aac', '-b:a', '128k', '-movflags', '+faststart', tmp]);
-  writePeaks(await pcmOf(tmp, '0:a:0'), outFile.replace(/^(.*)audio-(\d+-\w+)\.m4a$/, '$1peaks-$2.json'));
+  const { peaks } = await run(FFMPEG, ['-hide_banner', '-nostdin', '-v', 'error', ...SAFE, '-i', tmp, '-map', '0:a:0', '-ac', '1', '-ar', '8000', '-f', 's16le', '-'], { consume: peaksFrom });
+  await writePeaksFile(outFile.replace(/^(.*)audio-(\d+-\w+)\.m4a$/, '$1peaks-$2.json'), peaks);
   fs.renameSync(tmp, outFile);
 }
 
@@ -99,7 +100,11 @@ export async function makePoster(src, at, outFile, info = {}) {
 
 // The AbortSignal of the job this code runs for (set by the queue in api.js): stopping a job kills whatever ffmpeg it is running.
 export const stopSignal = new AsyncLocalStorage();
+const children = new Set();
+process.on('exit', () => { for (const c of children) c.kill('SIGKILL'); });   // nothing keeps writing into files the next start uses
 export function killOnStop(child) {
+  children.add(child);
+  child.on('close', () => children.delete(child)); child.on('error', () => children.delete(child));
   const signal = stopSignal.getStore();
   if (!signal) return;
   const kill = () => child.kill('SIGKILL');
@@ -108,15 +113,36 @@ export function killOnStop(child) {
   child.on('close', () => signal.removeEventListener('abort', kill));
 }
 
-function run(bin, args, { duration, onProgress, nice = true, capture = false, stderr = false } = {}) {
+// Calls onHung when a process has done nothing at all for config.jobStallSeconds: no processor time and no reading or writing.
+// Not "no progress shown": measuring loudness or moving the index of a big file to its front says nothing for minutes.
+// Checks are counted, not time, so waking up a paused machine is no reason. Needs /proc: without it nothing is ever called hung.
+function watch(child, onHung) {
+  const every = Math.min(5000, config.jobStallSeconds * 250), read = (f) => { try { return fs.readFileSync(`/proc/${child.pid}/${f}`, 'utf8'); } catch { return ''; } };
+  if (!(every > 0)) return () => {};
+  let last = '', idle = 0;
+  const timer = setInterval(() => {
+    const stat = read('stat'), now = stat.slice(stat.lastIndexOf(')')).split(' ').slice(12, 14).join() + read('io');
+    if (!stat || now !== last) { last = now; idle = 0; } else if (++idle * every >= config.jobStallSeconds * 1000) { clearInterval(timer); onHung(); }
+  }, every);
+  timer.unref();
+  return () => clearInterval(timer);
+}
+
+// Runs a program at low priority. Errors that say nothing about the video have .interrupted: the program was killed (short on memory)
+// or hung. consume: gets the output as a stream, its result is the result. capture: the output as a Buffer. stderr: that text.
+export function run(bin, args, { duration, onProgress, nice = true, capture = false, consume = null, stderr = false } = {}) {
   return new Promise((resolve, reject) => {
     stopSignal.getStore()?.throwIfAborted();
     const full = nice ? ['-n', NICE, bin, ...args] : args;
     const child = spawn(nice ? 'nice' : bin, full, { stdio: ['ignore', 'pipe', 'pipe'] });
     killOnStop(child);
-    let out = Buffer.alloc(0), err = '', buf = '';
-    child.stdout.on('data', (d) => {
-      if (capture) { out = Buffer.concat([out, d]); return; }
+    const name = path.basename(bin), interrupted = (why) => Object.assign(new Error(`${name} ${why}`), { interrupted: true });
+    const unwatch = watch(child, () => { child.kill('SIGKILL'); reject(interrupted('hung')); });   // not waiting for it to end: it may not
+    let err = '', buf = '';
+    const out = [], result = consume && consume(child.stdout);
+    result?.catch(() => child.kill('SIGKILL'));
+    if (!consume) child.stdout.on('data', (d) => {
+      if (capture) { out.push(d); return; }
       buf += d;
       let i;
       while ((i = buf.indexOf('\n')) >= 0) {
@@ -126,8 +152,13 @@ function run(bin, args, { duration, onProgress, nice = true, capture = false, st
       }
     });
     child.stderr.on('data', (d) => { err = (err + d).slice(-4000); });
-    child.on('error', reject);
-    child.on('close', (code) => code === 0 ? resolve(stderr ? err : out) : reject(new Error(`${path.basename(bin)} exited ${code}: ${err.trim().split('\n').slice(-3).join(' | ')}`)));
+    child.on('error', (e) => { unwatch(); reject(e); });
+    child.on('close', (code, signal) => {
+      unwatch();
+      if (code === 0) resolve(consume ? result : stderr ? err : Buffer.concat(out));
+      else if (signal) (result || Promise.resolve()).then(() => reject(interrupted(`was killed (${signal})`)), reject);
+      else reject(new Error(`${name} exited ${code}: ${err.trim().split('\n').slice(-3).join(' | ')}`));
+    });
   });
 }
 
@@ -228,14 +259,14 @@ export async function prepare(src, dir, info, onProgress = () => {}) {
     console.log(`prepared ${path.basename(dir)}: ${Math.round(info.duration)} s of ${info.vcodec} ${info.width}x${info.height}, ${info.audio.length} audio track(s) in ${took()}: ${times.join(', ')}`);
 
     const seen = new Map();   // hash of the decoded sound -> first track with it
-    const facts = info.audio.map((a) => {
-      const buf = fs.readFileSync(pcm(a.n));
-      const silent = maxOf(writePeaks(buf, path.join(dir, `peaks-${a.n}.json`))) <= 3;   // nothing above about -70 dBFS
-      const hash = crypto.createHash('sha256').update(buf).digest('hex');
-      const sameAs = !silent && seen.has(hash) ? seen.get(hash) : null;
+    const facts = [];
+    for (const a of info.audio) {
+      const { peaks, hash } = await peaksFrom(fs.createReadStream(pcm(a.n), { highWaterMark: 1 << 18 }));
+      await writePeaksFile(path.join(dir, `peaks-${a.n}.json`), peaks);
+      const silent = maxOf(peaks) <= 3;   // nothing above about -70 dBFS
+      facts.push({ n: a.n, silent, sameAs: !silent && seen.has(hash) ? seen.get(hash) : null });
       if (!seen.has(hash)) seen.set(hash, a.n);
-      return { n: a.n, silent, sameAs };
-    });
+    }
     onProgress(1);
     return { audio: facts, preview: playable ? 'ready' : 'needed', ...(direct ? { direct, directFile: asIs ? path.basename(src) : 'original.mp4' } : {}) };
   } finally {
@@ -285,20 +316,6 @@ export async function convertPreview(src, dir, info, onProgress = () => {}) {
 }
 // largest value without spreading (a long recording has millions of peaks)
 export const maxOf = (xs) => { let m = 0; for (const x of xs) if (x > m) m = x; return m; };
-
-// Waveform for the editor: 100 peaks per second, 0-255, from 8 kHz mono 16-bit PCM. Returns the peaks.
-function writePeaks(pcm, outFile) {
-  const samples = new Int16Array(pcm.buffer, pcm.byteOffset, Math.floor(pcm.length / 2));
-  const per = 80, peaks = new Array(Math.ceil(samples.length / per));
-  for (let i = 0; i < peaks.length; i++) {
-    let max = 0;
-    for (let j = i * per, e = Math.min(samples.length, j + per); j < e; j++) { const v = Math.abs(samples[j]); if (v > max) max = v; }
-    peaks[i] = Math.round(Math.sqrt(max / 32768) * 255); // sqrt so quiet audio is still visible
-  }
-  fs.writeFileSync(outFile, JSON.stringify({ rate: 100, peaks }));
-  return peaks;
-}
-const pcmOf = (src, map) => run(FFMPEG, ['-hide_banner', '-nostdin', '-v', 'error', ...SAFE, '-i', src, '-map', map, '-ac', '1', '-ar', '8000', '-f', 's16le', '-'], { capture: true });
 
 const even = (x) => Math.max(2, Math.round(x / 2) * 2);
 

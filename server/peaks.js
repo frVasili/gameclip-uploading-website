@@ -1,10 +1,11 @@
-// Streaming waveform peaks and content hash for 8 kHz mono 16-bit PCM, without holding a whole recording in memory.
+// Waveforms for the editor: 100 peaks per second, 0-255, from 8 kHz mono 16-bit PCM, and a hash of that sound. Read as a stream,
+// because a long recording in one buffer held up every other request for seconds.
 import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 
 const PER = 80;
 const YIELD_BYTES = 1 << 20;
-const peakOf = (max) => Math.round(Math.sqrt(max / 32768) * 255);
+const peakOf = (max) => Math.round(Math.sqrt(max / 32768) * 255);   // the root keeps quiet audio visible
 
 export class PeakMeter {
   #hash = crypto.createHash('sha256');

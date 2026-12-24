@@ -36,6 +36,7 @@ export const config = {
   chunkBytes: num('UPLOAD_CHUNK_MB', 32) * 1024 * 1024,      // must stay under any proxy body limit (Cloudflare: 100 MB)
   encodeThreads: num('ENCODE_THREADS', 4),
   encodeNice: num('ENCODE_NICE', 15),
+  jobStallSeconds: num('JOB_STALL_SECONDS', 300),            // an ffmpeg that does nothing at all for this long is killed; 0 = never
   // Optional hardware encoding (AMD/Intel VAAPI), e.g. /dev/dri/renderD128. Off when empty.
   vaapiDevice: str('VAAPI_DEVICE'),
   gpuDefault: bool('GPU_DEFAULT', false),                     // tick "Fast GPU encode" by default on new edits
