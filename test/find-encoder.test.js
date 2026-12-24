@@ -43,10 +43,10 @@ test('no hardware: software at the real frame rate; other browsers are never tol
   assert.equal((await firefox.findEncoder()).kind, 'software'); assert.ok(asked.every((c) => c.framerate === 60));
 });
 test('the report lists what was tried and the last clip', async () => {
-  hw = vaapi; noteEncode({ error: 'x' });
+  hw = vaapi; noteEncode({ at: 1, stage: "encode" }); noteEncode({ at: 1, error: "x" });
   const r = await encodeReport();
   assert.deepEqual(r.tried.map((t) => [t.framerate, t.bitrateMode, t.supported]), [[60, 'variable', false], [60, 'constant', false], [30, 'variable', true]]);
-  assert.equal(r.found.kind, 'hardware'); assert.equal(r.lastEncode.error, 'x');
+  assert.equal(r.found.kind, 'hardware'); assert.equal(r.exports[0].error, 'x');
 });
 test('the encoder itself is checked and set up with the same lowered settings', async () => {
   let set; hw = vaapi;
