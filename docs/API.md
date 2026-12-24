@@ -57,7 +57,7 @@ JSON in and out. Errors: `{ "error": "message" }` with a 4xx/5xx status.
 | POST | `/api/uploads` | `{ name, size }` → 201 `{ id: "20 chars", chunkSize, received: 0, size, pieces: [] }`. Checks type, size, disk, quota first; unfinished uploads reserve their full declared size for quota and disk checks. The same `name` + `size` as one of your unfinished uploads returns that upload (with its `received` and `pieces`) to continue |
 | GET | `/api/uploads/<id>` | `{ received, size, chunkSize, pieces }` (to resume: `pieces` = numbers of the pieces that arrived) |
 | PUT | `/api/uploads/<id>?offset=N` | piece number N / chunkSize: raw bytes, exactly `chunkSize` (less for the last). Any order, several at once; a piece sent again is accepted → `{ received, pieces }` |
-| POST | `/api/uploads/<id>/complete` | probes the file → 201 Source (then prepared in the background), or 400 if it isn't a usable video |
+| POST | `/api/uploads/<id>/complete` | probes the file → 201 Source (then prepared in the background), or 400 if it isn't a usable video. Asking again gives the same Source |
 | DELETE | `/api/uploads/<id>` | cancel. Unfinished uploads untouched for 24 h are deleted |
 
 ## Phone shortcut

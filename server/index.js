@@ -12,7 +12,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { config } from './config.js';
 import * as auth from './auth.js';
-import { handleApi, handleDrop, userError } from './api.js';
+import { handleApi, handleDrop, userError, closeQueues } from './api.js';
 import { handleClipPage, notFoundPage } from './pages.js';
 import { send, json, sendFile, readBody, TYPES } from './http.js';
 
@@ -146,6 +146,7 @@ server.listen(config.port, config.host, () => console.log(`${config.siteName} li
 for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => {
   if (stopping) return;
   stopping = true;
+  closeQueues();
   for (const res of changing) if (!res.headersSent) res.setHeader('Connection', 'close');
   server.close(); server.closeIdleConnections();
   setTimeout(() => process.exit(0), STOP_WITHIN);

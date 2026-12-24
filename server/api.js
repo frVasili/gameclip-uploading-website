@@ -4,6 +4,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { config, publicBase } from './config.js';
 import * as store from './store.js';
 import * as auth from './auth.js';
@@ -43,23 +44,37 @@ function sideFfmpeg(fn) {
 }
 
 function enqueue(job) {
-  Object.assign(job, { id: store.randomId(10), state: 'queued', progress: 0, created: Date.now(), abort: new AbortController() });
+  Object.assign(job, { id: job.id || store.randomId(10), state: 'queued', progress: 0, created: Date.now(), abort: new AbortController() });
   const l = laneOf(job);
   jobs.set(job.id, job); place(l.queue, l.running, job); pump(l);
   return job;
 }
+// A program that was killed (the server ran short on memory) or hung says nothing about the video: such a job runs once more.
+const RETRY_WAIT = 5000;
+let closing = false;
+// The server is about to end: jobs stay in the files as they are, and the next start goes on with them.
+export function closeQueues() { closing = true; }
 async function pump(l) {
-  if (l.running || !l.queue.length) return;
+  if (closing || l.running || !l.queue.length) return;
   const job = l.running = l.queue.shift();
   job.state = 'running'; job.started = Date.now();
+  const once = () => stopSignal.run(job.abort.signal, () => job.run((f) => { job.progress = Math.round(f * 1000) / 1000; }));
   try {
-    await stopSignal.run(job.abort.signal, () => job.run((f) => { job.progress = Math.round(f * 1000) / 1000; }));
+    try { await once(); } catch (e) {
+      if (!e.interrupted || job.abort.signal.aborted || closing) throw e;
+      console.error(`[job ${job.kind} ${job.id}] ${e.message}: trying once more`);
+      job.retried = true; job.progress = 0;
+      await sleep(RETRY_WAIT, null, { signal: job.abort.signal });
+      await once();
+    }
     job.state = 'done'; job.progress = 1;
   } catch (e) {
     if (job.abort.signal.aborted) { job.state = 'stopped'; job.onStop?.(); }
+    else if (closing) return;
     else {
-      job.state = 'error'; job.error = e.message;
       console.error(`[job ${job.kind} ${job.id}]`, e.message);
+      if (e.interrupted) e = new Error('the encoder was interrupted twice; the server may be too busy, try again later');
+      job.state = 'error'; job.error = e.message;
       job.onError?.(e);
     }
   }
@@ -74,6 +89,7 @@ async function pump(l) {
 function stopJob(job) {
   if (job.kind !== 'render' || job.saved || (job.state !== 'queued' && job.state !== 'running')) return false;
   if (job.abort.signal.aborted) return true;
+  job.onStopping?.();   // before anything else: a restart from here on must not bring it back
   job.abort.abort(new Error('stopped'));
   if (job.state === 'queued') {
     exportLane.queue.splice(exportLane.queue.indexOf(job), 1);
@@ -144,16 +160,6 @@ function checkOldTracks(s) {
   } catch (e) { console.error(`checking tracks of ${s.id}:`, e.message); }
 }
 
-// After a restart: redo interrupted preparing, mark interrupted exports as failed.
-for (const s of store.listSources()) {
-  if (s.status === 'preparing' || s.status === 'queued') prepareJob(s);
-  else if (s.status === 'ready' && s.preview === 'converting') previewJob(s);
-  checkOldTracks(s);
-  let changed = false;
-  for (const x of s.exports || []) if (x.state === 'queued' || x.state === 'running') { x.state = 'error'; x.error = 'interrupted by a restart'; changed = true; }
-  if (changed) store.saveSource(s);
-}
-
 // ---- housekeeping: stale uploads, optional expiry of old recordings ----
 function housekeeping() {
   try {
@@ -203,27 +209,32 @@ const cleanTitle = (t) => String(t ?? '').replace(/[\u0000-\u001f]/g, ' ').trim(
 // upload: the picture, encoded by the visitor's device (server/device.js); anything wrong with it and the clip is
 // encoded here after all.
 const deviceFile = (clipId) => path.join(store.TMP, `${clipId}.device.mp4`);
-for (const f of fs.readdirSync(store.TMP)) if (f.endsWith('.device.mp4')) fs.rmSync(path.join(store.TMP, f), { force: true });   // left by a restart
 // What makes two exports the same clip: everything but the title, the thumbnail and where it is encoded.
 const sameClip = ({ title, thumbTime, gpu: _, device, ...rest }) => JSON.stringify(rest);
 const twin = (sid, edit) => [...jobs.values()].find((j) => j.kind === 'render' && j.sid === sid && (j.state === 'queued' || j.state === 'running') && !j.abort.signal.aborted && j.same === sameClip(edit));
+// Everything needed to make the clip is kept with the recording until it has ended (job), so a restart goes on with it.
 function exportJob(s, edit, upload = null) {
-  const clipId = store.randomId();
+  const clipId = store.randomId(), meta = store.getSource(s.id);
+  if (!meta) throw Object.assign(new Error('the recording was deleted'), { status: 404 });
   if (upload) uploads.claimUpload(upload, deviceFile(clipId));
-  const meta = store.getSource(s.id);
+  const x = { clipId, created: Date.now(), state: 'queued', title: edit.title, job: { id: store.randomId(10), edit, starts: 0 } };
   meta.edit = edit;
-  meta.exports = [{ clipId, created: Date.now(), state: 'queued', title: edit.title }, ...(meta.exports || [])];
+  meta.exports = [x, ...(meta.exports || [])];
   store.saveSource(meta);
+  return queueExport(meta, x);
+}
+function queueExport(s, { clipId, job: { id, edit, starts } }) {
+  let upload = edit.device;
   const setState = (patch) => {
     const m = store.getSource(s.id); if (!m) return;
-    const x = (m.exports || []).find((y) => y.clipId === clipId); if (x) Object.assign(x, patch);
+    const x = (m.exports || []).find((y) => y.clipId === clipId); if (x) { Object.assign(x, patch); if (x.state === 'done' || x.state === 'error') delete x.job; }
     store.saveSource(m);
   };
   const clean = () => { for (const f of [`${clipId}.mp4`, `${clipId}.jpg`, `${clipId}.device.mp4`]) fs.rmSync(path.join(store.TMP, f), { force: true }); };
   const job = {
-    kind: 'render', sid: s.id, clipId, owner: s.owner, same: sameClip(edit), device: !!upload,
+    id, kind: 'render', sid: s.id, clipId, owner: s.owner, same: sameClip(edit), device: upload,
     run: async (progress) => {
-      setState({ state: 'running' });
+      setState({ state: 'running', job: { id, edit, starts: ++starts } });
       const m = store.getSource(s.id);
       if (!m) throw new Error('the upload was deleted');
       const tmp = path.join(store.TMP, `${clipId}.mp4`), tmpJpg = path.join(store.TMP, `${clipId}.jpg`);
@@ -231,10 +242,12 @@ function exportJob(s, edit, upload = null) {
       let r = null;
       if (upload) {
         try { r = await finishDeviceClip(src, m.info, edit, deviceFile(clipId), tmp, store.TMP, progress); } catch (e) {
-          if (job.abort.signal.aborted) throw e;
+          if (job.abort.signal.aborted || (e.interrupted && !job.retried)) throw e;   // stopped, or worth another try as it is
           console.error(`${clipId}: not using the clip the visitor's device made, encoding it here: ${e.message}`);
-          edit = { ...edit, device: false }; job.redone = userError(e.message); job.device = false; progress(0);
-        } finally { fs.rmSync(deviceFile(clipId), { force: true }); }
+          edit = { ...edit, device: false }; job.redone = userError(e.message); job.device = upload = false; progress(0);
+          setState({ job: { id, edit, starts } });
+        }
+        fs.rmSync(deviceFile(clipId), { force: true }); upload = false;
       }
       const t0 = Date.now();
       job.timing = r?.timing;
@@ -254,13 +267,48 @@ function exportJob(s, edit, upload = null) {
       clean();
       setState({ state: 'error', error: userError(e.message) });
     },
+    onStopping: () => setState({ state: 'stopped' }),
     onStop: () => {
       clean();
       const m = store.getSource(s.id); if (m) { m.exports = (m.exports || []).filter((x) => x.clipId !== clipId); store.saveSource(m); }
     },
   };
+  if (upload && !fs.existsSync(deviceFile(clipId))) { edit = { ...edit, device: false }; job.device = upload = false; job.redone = 'the server was restarted'; }
   return enqueue(job);
 }
+
+// After a restart: go on with whatever was waiting or running, in the same order and under the same job ids (open pages keep asking
+// for those), and remove what the last run left half done. An export that was stopped stays stopped.
+const MAX_STARTS = 5;   // an export that was running every time the server went down may be the reason for it
+function goOn() {
+  const waiting = [];
+  for (const s of store.listSources()) {
+    if (s.status === 'preparing' || s.status === 'queued') prepareJob(s);
+    else if (s.status === 'ready' && s.preview === 'converting') previewJob(s);
+    checkOldTracks(s);
+    const was = JSON.stringify(s.exports);
+    s.exports = (s.exports || []).filter((x) => x.state !== 'stopped');
+    for (const x of s.exports) {
+      if (x.state !== 'queued' && x.state !== 'running') continue;
+      const clip = store.getClip(x.clipId);
+      if (clip) { Object.assign(x, { state: 'done', size: clip.size }); delete x.job; }   // it was finished, only not noted here
+      else if (!x.job || x.job.starts >= MAX_STARTS) { Object.assign(x, { state: 'error', error: 'interrupted by a restart' }); delete x.job; }
+      else waiting.push([s, x]);
+    }
+    if (JSON.stringify(s.exports) !== was) store.saveSource(s);
+    // files a job was still writing
+    for (const f of fs.readdirSync(store.sourceDir(s.id))) if (/^(pcm-\d+\.tmp|preview\.tmp\.mp4|[\w-]+\.(m4a|jpg)\.tmp\.(m4a|jpg)|peaks-[\w-]+\.json\.tmp-\w+)$/.test(f)) fs.rmSync(path.join(store.sourceDir(s.id), f), { force: true });
+  }
+  const keep = new Set(waiting.map(([, x]) => path.basename(deviceFile(x.clipId))));
+  for (const f of fs.readdirSync(store.TMP)) {
+    if (!keep.has(f) && /^(([va]-)?\w{12}(\.device)?\.(mp4|jpg|m4a)|x264-\w{12}\.mp4-\d+\.log(\.mbtree)?(\.temp)?|cut-\w{6})$/.test(f)) fs.rmSync(path.join(store.TMP, f), { recursive: true, force: true });
+  }
+  waiting.sort(([, a], [, b]) => (a.state === 'running' ? 0 : 1) - (b.state === 'running' ? 0 : 1) || a.created - b.created);
+  for (const [s, x] of waiting) queueExport(s, x);
+  if (waiting.length) console.log(`going on with ${waiting.length} export(s) from before the restart`);
+}
+goOn();
+
 
 // ---- views ----
 const clipView = (req, c) => c && { ...c, ownerName: auth.userName(c.owner),
@@ -270,7 +318,7 @@ function sourceView(req, s) {
   if (!s) return null;
   return { ...s, ownerName: auth.userName(s.owner),
     jobs: [...jobs.values()].filter((j) => j.sid === s.id && j.state !== 'done' && j.state !== 'stopped').map(jobView),
-    exports: (s.exports || []).map((x) => ({ ...x, clip: x.state === 'done' ? clipView(req, store.getClip(x.clipId)) : null })) };
+    exports: (s.exports || []).filter((x) => x.state !== 'stopped').map(({ job, ...x }) => ({ ...x, clip: x.state === 'done' ? clipView(req, store.getClip(x.clipId)) : null })) };
 }
 const mine = (user, obj) => obj && (user.admin || obj.owner === user.id);
 function usageView(user) {
@@ -279,10 +327,13 @@ function usageView(user) {
 }
 
 const body = async (req) => { const t = await readBody(req); try { return t ? JSON.parse(t) : {}; } catch { throw Object.assign(new Error('invalid JSON'), { status: 400 }); } };
-const sendErr = (res, e) => json(res, e.status || 400, { error: e.message }, e.retryAfter ? { 'Retry-After': String(e.retryAfter) } : {});
+const sendErr = (res, e) => json(res, e.status || 400, { error: userError(e.message) }, e.retryAfter ? { 'Retry-After': String(e.retryAfter) } : {});
 
 // A fully received upload becomes a recording: probed, moved, queued for preparing. Throws 400 if it isn't a video.
-async function completeUpload(user, u) {
+// Asking again (the first answer got lost) gives the same recording.
+const completeUpload = (user, u) => once(`complete/${u.id}`, () => makeSource(user, u));
+const madeFrom = (user, uploadId) => store.listSources().find((s) => s.uploadId === uploadId && s.owner === user.id);
+async function makeSource(user, u) {
   let info;
   try { info = await probe(uploads.partPath(u.id)); } catch (e) {
     uploads.removeUpload(u.id);
@@ -290,7 +341,7 @@ async function completeUpload(user, u) {
   }
   const sid = store.randomId(16);
   uploads.finishUpload(u, sid);
-  const s = { id: sid, owner: user.id, name: u.name, file: `source.${u.ext}`, size: u.size, created: Date.now(), status: 'queued', info, exports: [] };
+  const s = { id: sid, uploadId: u.id, owner: user.id, name: u.name, file: `source.${u.ext}`, size: u.size, created: Date.now(), status: 'queued', info, exports: [] };
   store.saveSource(s); store.forgetUsage();
   prepareJob(s);
   return s;
@@ -366,6 +417,8 @@ export async function handleApi(req, res, url, user) {
   }
   if ((r = /^\/api\/uploads\/([A-Za-z0-9]{20})(\/complete)?$/.exec(p))) {
     const u = uploads.getUpload(r[1]);
+    const made = !u && r[2] && m === 'POST' && madeFrom(user, r[1]);
+    if (made) return json(res, 201, sourceView(req, made));
     if (!u || u.owner !== user.id) return json(res, 404, { error: 'no such upload' });
     if (!r[2] && m === 'GET') return json(res, 200, { id: u.id, name: u.name, size: u.size, received: u.received, chunkSize: u.chunk, pieces: u.pieces });
     if (!r[2] && m === 'DELETE') { uploads.removeUpload(u.id); return json(res, 200, { ok: true }); }
@@ -410,7 +463,12 @@ export async function handleApi(req, res, url, user) {
     if (r[2] && m === 'GET') return sendFile(req, res, store.clipFile(c.id, r[2].slice(1)), { 'Cache-Control': 'private, max-age=3600' }, { maxRange: MEDIA_PIECE });
     if (r[2]) return json(res, 405, { error: 'method not allowed' });
     if (m === 'GET') return json(res, 200, clipView(req, c));
-    if (m === 'PATCH') { const b = await body(req); if (typeof b.title === 'string') c.title = cleanTitle(b.title); store.saveClip(c); return json(res, 200, clipView(req, c)); }
+    if (m === 'PATCH') {
+      const b = await body(req), now = store.getClip(c.id);
+      if (!now) return json(res, 404, { error: 'no such clip' });
+      if (typeof b.title === 'string') now.title = cleanTitle(b.title);
+      store.saveClip(now); return json(res, 200, clipView(req, now));
+    }
     if (m === 'DELETE') {
       store.deleteClip(c.id); store.forgetUsage();
       const s = c.sourceId && store.getSource(c.sourceId);
@@ -426,10 +484,11 @@ export async function handleApi(req, res, url, user) {
     const srcFile = path.join(store.sourceDir(s.id), s.file);
     if (sub === '' && m === 'GET') return json(res, 200, sourceView(req, s));
     if (sub === '' && m === 'PATCH') {
-      const b = await body(req);
-      try { if (b.edit) s.edit = cleanEdit(s.info, b.edit); } catch (e) { return sendErr(res, e); }
-      if (typeof b.name === 'string' && b.name.trim()) s.name = cleanTitle(b.name);
-      store.saveSource(s); return json(res, 200, sourceView(req, s));
+      const b = await body(req), now = store.getSource(s.id);   // as it is now: an export may have finished while the body arrived
+      if (!now) return json(res, 404, { error: 'no such upload' });
+      try { if (b.edit) now.edit = cleanEdit(now.info, b.edit); } catch (e) { return sendErr(res, e); }
+      if (typeof b.name === 'string' && b.name.trim()) now.name = cleanTitle(b.name);
+      store.saveSource(now); return json(res, 200, sourceView(req, now));
     }
     if (sub === '' && m === 'DELETE') {
       if ([...jobs.values()].some((j) => j.sid === s.id && j.state === 'running')) return json(res, 409, { error: 'a job for this upload is running' });
@@ -515,7 +574,7 @@ export async function handleApi(req, res, url, user) {
         if (other) return json(res, 409, { error: 'this clip is already being made', twin: jobView(other) });
         if (b.deviceError) console.warn(`the visitor's device could not make a clip of ${s.id}: ${String(b.deviceError).replace(/[\u0000-\u001f]/g, ' ').slice(0, 300)}`);
       } catch (e) { return sendErr(res, e); }
-      return json(res, 202, jobView(exportJob(s, edit, upload)));
+      try { return json(res, 202, jobView(exportJob(s, edit, upload))); } catch (e) { return sendErr(res, e); }
     }
     // the recording as uploaded, in pieces: read by a browser that encodes the clip itself
     if (sub === 'recording' && m === 'GET') return sendFile(req, res, srcFile, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'private, max-age=86400' }, { maxRange: MEDIA_PIECE });

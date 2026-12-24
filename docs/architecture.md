@@ -10,7 +10,7 @@
   `auth.json.damaged-<time>`. Without a usable copy the server refuses to start rather than forget everyone.
 - `server/api.js`: signed-in API: chunked uploads, library, editor endpoints, exports, user management,
   the ffmpeg job queues (one export and one editor job at a time), housekeeping (stale uploads, optional retention).
-- `server/queue.js`: who is next in a queue.
+- `server/queue.js`: who is next in a queue. `server/peaks.js`: waveforms.
 - `server/uploads.js`: resumable upload in pieces (plus `writeWhole` for the one-request phone shortcut), several at once, any order (Cloudflare's 100 MB body limit;
   flaky connections; one request through the proxy is slower than the line).
 - `server/media.js`: probe, editor previews (silent video, per-track audio, peaks, leveled previews), the size
@@ -73,6 +73,12 @@ browser needs an AAC encoder (Firefox has none, Chromium only on some systems), 
   3.7, the export 7.5 s instead of 7.1, with about 230 MB more memory. Preparing is a copy and goes before conversions.
 - Stopping aborts the job's signal; `media.js` kills whatever ffmpeg runs under it (`stopSignal`). `job.saved` marks the moment a clip
   counts as finished: from then on it can't be stopped, only deleted. So a stop leaves a whole clip or nothing.
+- Restart: an unfinished export keeps its settings, job id and number of starts with the recording (`exports[].job` in `meta.json`), and
+  `goOn()` queues it again under the same id, so open pages just keep waiting. Stopping is written down before ffmpeg is killed, so a
+  stopped export never comes back. After five starts that each ended in a restart it is given up. Half-written files are removed at start.
+- An ffmpeg that was killed (short on memory) or did nothing at all for `JOB_STALL_SECONDS` (no processor time, no reading or writing)
+  says nothing about the video: the job runs once more, then fails. Other errors are not retried.
+- Never collect a long recording's sound in one buffer: 44 minutes froze the whole site for 12 s. `peaks.js` reads it as a stream.
 - `holdPage` (leave.js) is held while leaving would lose something: an upload, an encode on this device, sending it. The site's own
   dialog covers links and Back; the browser's covers closing, reloading and other addresses. Safari on iPhone and iPad never
   fires `beforeunload` (WebKit bug 219102), so closing the tab there asks nothing; the notice on screen is the only warning.
