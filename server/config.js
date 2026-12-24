@@ -35,6 +35,7 @@ export const config = {
   sessionDays: num('SESSION_DAYS', 30),
   chunkBytes: num('UPLOAD_CHUNK_MB', 32) * 1024 * 1024,      // must stay under any proxy body limit (Cloudflare: 100 MB)
   encodeThreads: num('ENCODE_THREADS', 4),
+  losslessCut: bool('LOSSLESS_CUT', false),                    // copy H.264 recordings instead of encoding them, when nothing but the length changes
   encodeNice: num('ENCODE_NICE', 15),
   jobStallSeconds: num('JOB_STALL_SECONDS', 300),            // an ffmpeg that does nothing at all for this long is killed; 0 = never
   // Optional hardware encoding (AMD/Intel VAAPI), e.g. /dev/dri/renderD128. Off when empty.

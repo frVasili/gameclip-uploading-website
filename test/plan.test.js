@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 process.env.DATA_DIR = (await import('node:fs')).mkdtempSync((await import('node:os')).tmpdir() + '/clips-test-');
 process.env.ADMIN_PASSWORD ||= 'unit-test-password';
-const { plan, qualityCeilingKbps, PRESETS } = await import('../server/media.js');
+const { plan, qualityCeilingKbps, PRESETS, canCopy } = await import('../server/media.js');
 const { randomId, CLIP_ID } = await import('../server/store.js');
 
 const info = { duration: 600, width: 1920, height: 1080, fps: 60, audio: [{ n: 0 }, { n: 1 }] };
@@ -129,4 +129,14 @@ test('quality-based sizes report an upper bound; fixed sizes do not', () => {
   assert.equal(short.mode.kind, 'crf'); assert.ok(short.maxBytes >= short.estBytes && short.maxBytes <= 250e6);
   const long = plan(info, edit({ end: 300, preset: 'upload' }));   // 2-pass
   assert.equal(long.maxBytes, null);
+});
+
+test('the picture is copied only when nothing but the length changes and the result is allowed to be that big', () => {
+  const info = { duration: 100, width: 1280, height: 720, fps: 60, vcodec: 'h264', vprofile: 'High', pixFmt: 'yuv420p', bitrate: 5.4e6, rotation: 0, color: {}, audio: [] };
+  const edit = { start: 1, end: 60, tracks: [], preset: 'discord', resolution: 'auto', fps: 'source' };
+  const can = (i, e) => { const a = { ...info, ...i }, b = { ...edit, ...e }; return canCopy(a, b, plan(a, b)); };
+  assert.equal(can(), true); assert.equal(can({}, { fadeIn: 1 }), true, 'a fade of the sound only');
+  assert.equal(can({}, { preset: 'original' }), true);
+  for (const [i, e] of [[{ vcodec: 'hevc' }], [{ pixFmt: 'yuv420p10le' }], [{ vprofile: 'High 4:4:4 Predictive' }], [{ rotation: 90 }], [{ color: { trc: 'smpte2084' } }], [{ fps: 120 }], [{ bitrate: 0 }],
+    [{ bitrate: 60e6 }], [{}, { resolution: '480' }], [{}, { fps: '30' }], [{}, { videoFade: true, fadeOut: 1 }], [{}, { preset: 'upload' }]]) assert.equal(can(i, e), false, JSON.stringify([i, e]));
 });

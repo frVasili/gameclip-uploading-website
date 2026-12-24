@@ -14,7 +14,7 @@ after(() => { for (const s of servers) s.kill('SIGKILL'); fs.rmSync(root, { recu
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(what, fn, ms = 60e3) { for (const t = Date.now(); Date.now() - t < ms; await sleep(60)) { const r = await fn(); if (r) return r; } throw new Error(`waited too long: ${what}`); }
 const video = path.join(root, 'v.mp4');
-if (!opts.skip) spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=960x540:rate=30:duration=16', '-f', 'lavfi', '-i', 'sine=duration=16', '-c:v', 'libx264', '-preset', 'ultrafast', '-c:a', 'aac', video]);
+if (!opts.skip) spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=960x540:rate=30:duration=16', '-f', 'lavfi', '-i', 'sine=duration=16', '-c:v', 'libx264', '-preset', 'ultrafast', '-pix_fmt', 'yuv420p', '-g', '60', '-c:a', 'aac', video]);
 const DATA = opts.skip ? null : fs.readFileSync(video);
 
 async function boot(name, env = {}) {
@@ -118,6 +118,19 @@ test('an ffmpeg that hangs is killed and tried once more', { ...opts, skip: opts
   await c.encoding(a.id);
   for (const p of c.ffmpegs()) process.kill(p, 'SIGSTOP');
   assert.equal((await c.ended(a.id)).state, 'done'); assert.match(c.log, /hung: trying once more/);
+  await c.end('SIGKILL');
+});
+
+test('LOSSLESS_CUT: a trimmed clip is copied, with the sound, and nothing from before the cut is left in it', opts, async () => {
+  const c = await boot('copy', { LOSSLESS_CUT: 'true' }), sid = await c.recording();
+  const a = await c.make(sid, { start: 3.1, end: 14 }), b = await c.make(sid, { start: 3.1, end: 14, resolution: '480' });
+  assert.equal((await c.ended(a.id)).state, 'done'); assert.equal((await c.ended(b.id)).state, 'done');
+  const clip = async (j) => (await c.api(`/api/clips/${j.clipId}`)).json;
+  assert.equal((await clip(a)).copied, true); assert.equal((await clip(b)).copied, undefined, 'a smaller picture has to be encoded');
+  const pr = JSON.parse(spawnSync('ffprobe', ['-v', 'error', '-ignore_editlist', '1', '-count_packets', '-show_entries', 'stream=codec_type,nb_read_packets,duration', '-of', 'json', path.join(c.dir, 'clips', `${a.clipId}.mp4`)]).stdout).streams;
+  const v = pr.find((x) => x.codec_type === 'video'), s = pr.find((x) => x.codec_type === 'audio');
+  assert.ok(Number(v.nb_read_packets) <= 10.9 * 30 + 4, `${v.nb_read_packets} frames`); assert.ok(Math.abs(s.duration - v.duration) < 0.15);
+  assert.deepEqual(fs.readdirSync(path.join(c.dir, 'tmp')), []);
   await c.end('SIGKILL');
 });
 

@@ -49,7 +49,7 @@ JSON in and out. Errors: `{ "error": "message" }` with a 4xx/5xx status.
 ```
 **Job**: `{ id: "10 chars", kind: "prepare"|"preview"|"render", state: "queued"|"running"|"done"|"error"|"stopped", progress: 0..1, error?, clipId?, sourceId, created, position, device?, redone?, timing? }` (position: place in line, counting the job that is running; device: the picture comes from the visitor's device; redone: why that picture was not usable, so the server encoded the clip itself; timing: seconds the server needed for a device's clip, `{ check, sound, join }`)
 
-**Clip**: `{ id: "12 chars", owner, ownerName, title, created, width, height, fps, duration, size, hasThumb, sourceId, sourceGone, preset, gpu, device?, edit?: Edit, url, mp4 }` (sourceGone: the recording was deleted; the clip stays). `edit` is the cleaned settings used to make a finished clip; it is available only through signed-in clip API routes, never public pages or files.
+**Clip**: `{ id: "12 chars", owner, ownerName, title, created, width, height, fps, duration, size, hasThumb, sourceId, sourceGone, preset, gpu, copied?, device?, edit?: Edit, url, mp4 }` (sourceGone: the recording was deleted; the clip stays. copied: the picture was copied, not encoded: `LOSSLESS_CUT`). `edit` is the cleaned settings used to make a finished clip; it is available only through signed-in clip API routes, never public pages or files.
 
 ## Uploads (in pieces)
 | method | path | |

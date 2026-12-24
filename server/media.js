@@ -6,6 +6,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config.js';
 import { peaksFrom, writePeaksFile } from './peaks.js';
+import { smartCut, verifyCut } from './smartcut.js';
 
 export const FFMPEG = process.env.FFMPEG || 'ffmpeg';
 const FFPROBE = process.env.FFPROBE || 'ffprobe';
@@ -480,6 +481,15 @@ export const join = (video, audio, edit, p, outFile, fix = []) => run(FFMPEG, ['
   '-map', '0:v:0', ...(p.activeTracks.length ? ['-map', '1:a:0'] : []), '-c', 'copy', ...fix,
   '-map_metadata', '-1', '-map_chapters', '-1', '-metadata', `title=${(edit.title || '').slice(0, 200)}`, '-movflags', '+faststart', outFile]);
 
+// Whether the picture can be copied (smartcut.js): H.264 every browser plays, nothing changed but the length, and no bigger than what
+// encoding it would be allowed to be.
+export function canCopy(info, edit, p) {
+  const kbps = info.bitrate / 1000, fades = edit.videoFade && (edit.fadeIn > 0 || edit.fadeOut > 0);
+  return info.vcodec === 'h264' && info.pixFmt === 'yuv420p' && /^(Constrained Baseline|Baseline|Main|High)$/.test(info.vprofile || '')
+    && !rotated(info) && !isHdr(info) && !fades && p.w === info.width && p.h === info.height && p.fps === info.fps
+    && kbps > 0 && (!p.cap || (kbps <= p.ceiling * 1.6 && (kbps + p.audioKbps) * 125 * p.dur <= p.cap * 0.97));
+}
+
 export async function render(src, info, edit, outFile, tmpDir, onProgress = () => {}) {
   info = await withColor(src, info);
   const p = plan(info, edit);
@@ -524,8 +534,25 @@ export async function render(src, info, edit, outFile, tmpDir, onProgress = () =
     }
   };
 
+  let copied = false;
+  const copyPicture = async () => {
+    const cut = { src, start: edit.start, fps: p.fps, outFile: tmpV, run: (bin, args) => run(bin, args, { capture: true }), safe: SAFE };
+    try {
+      await smartCut({ ...cut, end: edit.end, tmpDir, threads: config.encodeThreads });
+      await verifyCut({ ...cut, dur: p.dur });
+      return true;
+    } catch (e) {
+      stopSignal.getStore()?.throwIfAborted();
+      if (e.interrupted) throw e;
+      console.warn(`${path.basename(outFile)}: encoding it, the picture can't be copied: ${e.message}`);
+      return false;
+    }
+  };
+
   const videoSide = async () => {
-    if (useGpu) {
+    copied = config.losslessCut && canCopy(info, edit, p) && await copyPicture();
+    if (copied) onProgress(0.92);
+    else if (useGpu) {
       await gpuPass(hardwareKbps(p), 0, 0.92);   // GPU best quality: VBR below the CPU's peak cap
     } else if (p.mode.kind === 'crf') {
       const rate = ['-crf', String(p.mode.crf), ...(p.mode.maxrate ? ['-maxrate', `${p.mode.maxrate}k`, '-bufsize', `${p.mode.maxrate * 2}k`] : [])];
@@ -545,6 +572,7 @@ export async function render(src, info, edit, outFile, tmpDir, onProgress = () =
     const total = () => (size(tmpV) + size(tmpA)) * 1.01;
     let kbps = p.mode.kind === '2pass' ? p.mode.kbps : Math.min(p.ceiling, p.budget);
     for (let tries = 0; p.cap && total() > p.cap && tries < 3; tries++) {
+      copied = false;
       const ratio = Math.max(0.05, (p.cap * 0.95 - size(tmpA)) / size(tmpV));
       kbps = Math.max(100, Math.round(kbps * ratio));
       if (useGpu) await gpuPass(kbps, 0.92, 0.06); else await twoPass(kbps, 0.92, 0.06);
@@ -557,8 +585,8 @@ export async function render(src, info, edit, outFile, tmpDir, onProgress = () =
     for (const f of [tmpV, tmpA]) fs.rmSync(f, { force: true });
   }
   onProgress(1);
-  console.log(`rendered ${path.basename(outFile)}: ${p.dur.toFixed(1)} s at ${p.w}x${p.h} ${p.fps} fps in ${((Date.now() - t0) / 1000).toFixed(1)} s (${gpuMode ? `gpu ${gpuMode}` : 'cpu'}, ${p.mode.kind}; audio alongside in ${(sound.secs || 0).toFixed(1)} s)`);
-  return { bytes: fs.statSync(outFile).size, plan: p, gpu: useGpu };
+  console.log(`rendered ${path.basename(outFile)}: ${p.dur.toFixed(1)} s at ${p.w}x${p.h} ${p.fps} fps in ${((Date.now() - t0) / 1000).toFixed(1)} s (${gpuMode ? `gpu ${gpuMode}` : 'cpu'}, ${copied ? 'copied' : p.mode.kind}; audio alongside in ${(sound.secs || 0).toFixed(1)} s)`);
+  return { bytes: fs.statSync(outFile).size, plan: p, gpu: useGpu && !copied, copied };
 }
 
 export async function thumbnail(videoFile, t, outFile, maxW = 1280) {

@@ -260,7 +260,7 @@ function queueExport(s, { clipId, job: { id, edit, starts } }) {
       if (hasThumb) fs.renameSync(tmpJpg, store.clipFile(clipId, 'jpg'));
       store.saveClip({ id: clipId, owner: m.owner, title: edit.title || m.name.replace(/\.[^.]+$/, ''), created: Date.now(),
         width: r.plan.w, height: r.plan.h, fps: r.plan.fps, duration: r.plan.dur, size: r.bytes, hasThumb, sourceId: s.id,
-        preset: r.plan.preset, gpu: r.gpu, device: !!edit.device, edit });
+        preset: r.plan.preset, gpu: r.gpu, ...(r.copied ? { copied: true } : {}), device: !!edit.device, edit });
       setState({ state: 'done', size: r.bytes });
     },
     onError: (e) => {
@@ -301,7 +301,7 @@ function goOn() {
   }
   const keep = new Set(waiting.map(([, x]) => path.basename(deviceFile(x.clipId))));
   for (const f of fs.readdirSync(store.TMP)) {
-    if (!keep.has(f) && /^(([va]-)?\w{12}(\.device)?\.(mp4|jpg|m4a)|x264-\w{12}\.mp4-\d+\.log(\.mbtree)?(\.temp)?|cut-\w{6})$/.test(f)) fs.rmSync(path.join(store.TMP, f), { recursive: true, force: true });
+    if (!keep.has(f) && /^(([va]-)?\w{12}(\.device)?\.(mp4|jpg|m4a)|x264-\w{12}\.mp4-\d+\.log(\.mbtree)?(\.temp)?|smartcut-\w{6})$/.test(f)) fs.rmSync(path.join(store.TMP, f), { recursive: true, force: true });
   }
   waiting.sort(([, a], [, b]) => (a.state === 'running' ? 0 : 1) - (b.state === 'running' ? 0 : 1) || a.created - b.created);
   for (const [s, x] of waiting) queueExport(s, x);

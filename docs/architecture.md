@@ -15,6 +15,7 @@
   flaky connections; one request through the proxy is slower than the line).
 - `server/media.js`: probe, editor previews (silent video, per-track audio, peaks, leveled previews), the size
   planner, the render (x264 two-pass / CRF, or VAAPI), audio graph (leveling, mix, normalization, limiter).
+- `server/smartcut.js`: cuts an H.264 recording without encoding all of it (`LOSSLESS_CUT`, off by default).
 - `server/device.js`: clips encoded by the visitor's device: checks the file against the recording, adds the sound.
 - `server/pages.js`: anonymous watch pages with Open Graph video tags, access log (no IPs).
 - `server/store.js`: files under `DATA_DIR`; ids; usage per owner.
@@ -68,6 +69,14 @@ browser needs an AAC encoder (Firefox has none, Chromium only on some systems), 
   frames others depend on are decoded, of the clip all of them: 16-21% less work than decoding both whole. What is left is decoding. `LIMITS` in device.js come
   from real clips: undamaged ones scored 0.82 or more in the worst blocks, clips broken by a GPU decoder had dozens of
   frames below 0.7. Short, small damage between the compared places can still slip through.
+
+## Copying instead of encoding (`LOSSLESS_CUT`)
+For H.264 recordings where nothing but the length changes (`canCopy` in media.js) and the copy fits the size cap. `smartcut.js` encodes
+the part up to the next keyframe and copies the rest unchanged; the sound is made as always.
+- `verifyCut` checks every such clip: length, frame times, that the start and end decode, and every frame up to 2 s past the join
+  against the recording. If the cut or the check fails, the clip is encoded as usual.
+- The copy can only end on a complete group of B-frames, so it may be up to 3 frames longer than asked.
+- Tried on ffmpeg 6.0 and 7.0 and played in Chromium. Not yet on iPhones, Safari or in Discord, so it is off by default.
 
 ## Queues, stopping, leaving
 - Exports and the editor's jobs have a queue each. Measured on a 6-core CPU: a preview conversion beside an export took 4.9 s instead of
