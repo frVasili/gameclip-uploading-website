@@ -34,9 +34,11 @@ export const CLIP_ID = /^[A-Za-z0-9]{12}$/;
 export const SOURCE_ID = /^[A-Za-z0-9]{16}$/;
 export const UPLOAD_ID = /^[A-Za-z0-9]{20}$/;
 
-export function writeJson(file, obj, mode = 0o644) {
+// flush: on the disk before the old file is replaced (a power cut leaves one or the other). Can take a while on a busy
+// hard disk and holds up everything else, so only for the file that can't be made again.
+export function writeJson(file, obj, mode = 0o644, { flush = false } = {}) {
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, 1), { mode });
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, 1), { mode, flush });
   fs.renameSync(tmp, file);
 }
 export function readJson(file) {
@@ -61,7 +63,7 @@ const copy = (o) => (o ? structuredClone(o) : null);
 function warm(kind) {
   if (cache[kind]) return cache[kind];
   const k = KINDS[kind], m = new Map();
-  for (const id of k.ids()) { if (!k.id.test(id)) continue; const o = readJson(k.file(id)); if (o) m.set(id, o); }
+  for (const id of k.ids()) { if (!k.id.test(id)) continue; const o = readJson(k.file(id)); if (o) m.set(id, o); else console.error(`damaged ${kind} left out (its files stay): ${k.file(id)}`); }
   return (cache[kind] = m);
 }
 function put(kind, meta, mode) {

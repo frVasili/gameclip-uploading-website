@@ -2,10 +2,12 @@
 
 ## Layout
 - `server/index.js`: the single HTTP server and routing: `/` → `/home`, app pages, `/static/*`, `/api/*`,
-  public clip pages `/<12-char id>[.mp4|.jpg]`, `/healthz`.
+  public clip pages `/<12-char id>[.mp4|.jpg]`, `/healthz`. On SIGTERM it finishes requests that change something (8 s at most).
 - `server/config.js`: every setting, from env vars (documented in `.env.example`). Add new settings here and there.
 - `server/auth.js`: admin password (env, or generated into `data/admin-password.txt`), users created by the
   admin (password-only sign-in, so passwords are unique), scrypt hashes, sessions (hashed tokens), rate limiting.
+  `auth.json` is written together with a copy (`auth.json.bak`); a damaged file is replaced by the copy and kept as
+  `auth.json.damaged-<time>`. Without a usable copy the server refuses to start rather than forget everyone.
 - `server/api.js`: signed-in API: chunked uploads, library, editor endpoints, exports, user management,
   the ffmpeg job queues (one export and one editor job at a time), housekeeping (stale uploads, optional retention).
 - `server/queue.js`: who is next in a queue.

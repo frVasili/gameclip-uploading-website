@@ -13,10 +13,27 @@ import { DATA_DIR, writeJson, readJson, randomId } from './store.js';
 
 const FILE = path.join(DATA_DIR, 'auth.json');
 const COOKIE = 'clips_session';
-const loadDb = () => { const d = readJson(FILE) || {}; return { ...d, users: d.users || [], sessions: d.sessions || {}, invites: d.invites || [], uploadKeys: d.uploadKeys || {} }; };
+// The accounts exist nowhere else. A file that can't be read must never count as "no accounts": the next save would
+// make that permanent. So every save also writes a copy, used when the file is damaged.
+const COPY = `${FILE}.bak`;
+const isDb = (d) => !!d && typeof d === 'object' && !Array.isArray(d);
+function readDb() {
+  let text;
+  try { text = fs.readFileSync(FILE, 'utf8'); } catch (e) { if (e.code === 'ENOENT' && !fs.existsSync(COPY)) return {}; if (e.code !== 'ENOENT') throw e; }
+  try { const d = JSON.parse(text); if (isDb(d)) return d; } catch { /* damaged or missing */ }
+  const d = readJson(COPY);
+  if (!isDb(d)) throw new Error(`${FILE} is damaged and there is no usable copy (${COPY}). Restore it from a backup; the server doesn't start without it, so that no account is lost.`);
+  if (text !== undefined) fs.renameSync(FILE, `${FILE}.damaged-${Date.now()}`);
+  writeJson(FILE, d, 0o600, { flush: true });
+  console.error(`WARNING: auth.json was damaged or missing. Restored the copy from ${fs.statSync(COPY).mtime.toISOString()}: check the list of people.`);
+  return d;
+}
+function keepCopy() { try { writeJson(COPY, db, 0o600, { flush: true }); } catch (e) { console.error('copying auth.json:', e.message); } }
+const loadDb = () => { const d = readDb(); return { ...d, users: d.users || [], sessions: d.sessions || {}, invites: d.invites || [], uploadKeys: d.uploadKeys || {} }; };
 let db = loadDb();
+if (fs.existsSync(FILE)) keepCopy();
 const pruneInvites = () => { const now = Date.now(); db.invites = db.invites.filter((i) => i.expires > now); };
-const save = () => { pruneInvites(); writeJson(FILE, db, 0o600); };
+const save = () => { pruneInvites(); writeJson(FILE, db, 0o600, { flush: true }); keepCopy(); };
 
 // ---- admin password: from the environment, or generated once on first start ----
 let adminPassword = config.adminPassword;
@@ -62,6 +79,12 @@ async function verifyPassword(pw, stored) {
   return got.length === h.want.length && crypto.timingSafeEqual(got, h.want);
 }
 const needsRehash = (stored) => { const h = parseHash(stored); return !!h && paramString(h.q) !== paramString(CURRENT_PARAMS); };
+// Another admin password than at the last start: the admin is signed out everywhere, as friends are after a reset.
+if (!db.adminHash || !(await verifyPassword(adminPassword, db.adminHash))) {
+  if (db.adminHash) for (const [k, s] of Object.entries(db.sessions)) if (s.uid === 'admin') delete db.sessions[k];
+  db.adminHash = await hashPassword(adminPassword);
+  save();
+}
 // Easy to type and read out, ~70 bits: e.g. "k7qm-3xvt-9hpe-wd2r-ty"
 export function generatePassword() {
   const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
