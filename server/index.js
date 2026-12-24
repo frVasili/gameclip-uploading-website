@@ -120,7 +120,19 @@ async function handle(req, res) {
   return send(res, 404, notFoundPage(), 'text/html; charset=utf-8');
 }
 
+// Shutting down (a new version is deployed): requests that change something are finished first, such as a piece of an upload
+// that is still arriving; new ones get a 503, which the upload page tries again. Downloads are cut, players ask again.
+const STOP_WITHIN = 8000;   // Docker kills the container after 10 s
+let stopping = false;
+const changing = new Set();   // their responses
+const stopWhenIdle = () => { if (stopping && !changing.size) process.exit(0); };
+
 const server = http.createServer((req, res) => {
+  if (stopping) { res.writeHead(503, { Connection: 'close', 'Retry-After': '5' }); return res.end(); }
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    changing.add(res);
+    res.on('close', () => { changing.delete(res); setImmediate(stopWhenIdle); });
+  }
   Promise.resolve().then(() => handle(req, res)).catch((err) => {
     if (!res.headersSent && Number.isInteger(err?.status)) return json(res, err.status, { error: userError(err.message) || 'request failed' });
     console.error(`${req.method} ${req.url}:`, err);
@@ -131,4 +143,11 @@ server.requestTimeout = 0;   // long downloads and upload pieces on slow connect
 server.headersTimeout = 60e3;
 server.listen(config.port, config.host, () => console.log(`${config.siteName} listening on ${config.host}:${config.port}${config.publicUrl ? ` (public URL ${config.publicUrl})` : ''}`));
 
-for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => { server.close(); process.exit(0); });
+for (const sig of ['SIGTERM', 'SIGINT']) process.on(sig, () => {
+  if (stopping) return;
+  stopping = true;
+  for (const res of changing) if (!res.headersSent) res.setHeader('Connection', 'close');
+  server.close(); server.closeIdleConnections();
+  setTimeout(() => process.exit(0), STOP_WITHIN);
+  stopWhenIdle();
+});
