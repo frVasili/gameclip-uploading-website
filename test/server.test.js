@@ -255,6 +255,71 @@ test('a clip encoded by the visitor\'s device: used when it matches the recordin
   await alex(`/api/sources/${sid}`, { method: 'DELETE' });
 });
 
+test('stopping exports: ffmpeg ends at once, the queue moves on, nothing else is touched', { skip: !HAVE_FFMPEG && 'needs ffmpeg', timeout: 120e3 }, async () => {
+  const f = path.join(dir, 'long.mp4');
+  // (not spawnSync: blocked for seconds, this process would miss the server closing idle connections)
+  await new Promise((r) => spawn('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=1280x720:rate=60:duration=40', '-c:v', 'libx264', '-preset', 'ultrafast', f]).on('close', r));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const { id: sid } = (await upload(alex, f, 'long.mp4')).json;
+  for (let i = 0; i < 100 && (await alex(`/api/sources/${sid}`)).json.status !== 'ready'; i++) await sleep(100);
+  const source = fs.readFileSync(path.join(dir, 'sources', sid, 'source.mp4')), before = (await alex('/api/clips')).json.length;
+  const start = (body) => alex(`/api/sources/${sid}/export`, { method: 'POST', body: { start: 0, end: 40, preset: 'original', ...body } });
+  const job = async (id) => (await alex(`/api/jobs/${id}`)).json, stop = (who, id) => who(`/api/jobs/${id}/stop`, { method: 'POST' });
+  const ours = () => spawnSync('pgrep', ['-af', dir]).stdout.toString().split('\n').filter((l) => /\bffmpeg\b/.test(l));
+
+  const a = (await start({ title: 'one' })).json;
+  const same = await start({ title: 'another title' });   // the same clip again: only when asked for
+  assert.equal(same.status, 409); assert.equal(same.json.twin.id, a.id);
+  assert.equal((await alex(`/api/sources/${sid}/plan`, { method: 'POST', body: { start: 0, end: 40, preset: 'original' } })).json.twin.id, a.id);
+  const b = (await start({ again: true })).json, c = (await start({ start: 5, end: 7 })).json;
+  assert.ok(b.id && c.id);
+  for (let i = 0; i < 100 && !((await job(a.id)).progress > 0); i++) await sleep(50);
+  assert.ok(ours().length, 'ffmpeg is running');
+
+  assert.equal((await stop(anon, a.id)).status, 401);
+  const eve = client(), made = await admin('/api/users', { method: 'POST', body: { name: 'Eve' } });
+  await eve('/api/login', { method: 'POST', body: { name: 'Eve', password: made.json.password } });
+  assert.equal((await stop(eve, a.id)).status, 404, "someone else's export");
+  assert.equal((await alex(`/api/jobs/${a.id}/stop`, { method: 'POST', csrf: false })).status, 403);
+
+  // a new recording is prepared while the export runs
+  const { id: other } = (await upload(eve, f, 'other.mp4')).json;
+  for (let i = 0; i < 60 && (await eve(`/api/sources/${other}`)).json.status !== 'ready'; i++) await sleep(100);
+  assert.equal((await eve(`/api/sources/${other}`)).json.status, 'ready'); assert.equal((await job(a.id)).state, 'running');
+
+  assert.equal((await stop(alex, b.id)).status, 200); assert.equal((await job(b.id)).state, 'stopped', 'a waiting one goes at once');
+  assert.equal((await stop(admin, a.id)).status, 200, 'the admin may');
+  for (let i = 0; i < 40 && (await job(a.id)).state !== 'stopped'; i++) await sleep(50);
+  assert.equal((await job(a.id)).state, 'stopped');
+  for (let i = 0; i < 300 && (await job(c.id)).state !== 'done'; i++) await sleep(100);
+  const last = await job(c.id); assert.equal(last.state, 'done', 'the next one ran');
+  assert.equal((await stop(alex, c.id)).status, 409, 'too late'); assert.equal((await anon(`/${last.clipId}`)).status, 200);
+  assert.deepEqual((await alex(`/api/sources/${sid}`)).json.exports.map((x) => [x.clipId, x.state]), [[c.clipId, 'done']]);
+  assert.equal((await alex('/api/clips')).json.length, before + 1);
+  assert.ok(source.equals(fs.readFileSync(path.join(dir, 'sources', sid, 'source.mp4'))));
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'tmp')), [], 'no unfinished files left');
+  assert.deepEqual(ours(), []);
+});
+
+test('stopping an export at any moment, also as it finishes, leaves a whole clip or none', { skip: !HAVE_FFMPEG && 'needs ffmpeg', timeout: 120e3 }, async () => {
+  const f = path.join(dir, 'tiny.mp4'), seen = new Set();
+  assert.equal(spawnSync('ffmpeg', ['-v', 'error', '-y', '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=30:duration=3', '-c:v', 'libx264', f]).status, 0);
+  const { id: sid } = (await upload(alex, f, 'tiny.mp4')).json;
+  for (let i = 0; i < 100 && (await alex(`/api/sources/${sid}`)).json.status !== 'ready'; i++) await new Promise((r) => setTimeout(r, 50));
+  for (let k = 0; k < 24; k++) {
+    const j = (await alex(`/api/sources/${sid}/export`, { method: 'POST', body: { start: 0, end: 2 + k / 100 } })).json;
+    await new Promise((r) => setTimeout(r, k * 25));
+    const s = await alex(`/api/jobs/${j.id}/stop`, { method: 'POST' });
+    let end; for (let i = 0; i < 200; i++) { end = (await alex(`/api/jobs/${j.id}`)).json; if (!['queued', 'running'].includes(end.state)) break; await new Promise((r) => setTimeout(r, 20)); }
+    seen.add(end.state);
+    assert.equal(end.state, s.status === 200 ? 'stopped' : 'done');
+    assert.equal((await anon(`/${j.clipId}.mp4`)).status, end.state === 'done' ? 200 : 404);
+    assert.equal(fs.existsSync(path.join(dir, 'clips', `${j.clipId}.jpg`)), end.state === 'done');
+  }
+  assert.deepEqual(fs.readdirSync(path.join(dir, 'tmp')), []);
+  console.log('stopped at 24 moments, ended as:', [...seen].join(', '));
+});
+
 test('phone shortcut: upload keys are per person, shown once, replaceable, and only upload', async () => {
   const robin = client();
   const made = await admin('/api/users', { method: 'POST', body: { name: 'Robin' } });

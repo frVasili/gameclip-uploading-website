@@ -47,7 +47,7 @@ JSON in and out. Errors: `{ "error": "message" }` with a 4xx/5xx status.
   device: bool,                                 // set by the server: the picture was encoded by the visitor's device
   gpu: bool }                                   // VAAPI encode if the server has it (default: GPU_DEFAULT)
 ```
-**Job**: `{ id: "10 chars", kind: "prepare"|"preview"|"render", state: "queued"|"running"|"done"|"error", progress: 0..1, error?, clipId?, sourceId, position, redone? }` (redone: the picture a device sent was not usable, the server encoded the clip itself)
+**Job**: `{ id: "10 chars", kind: "prepare"|"preview"|"render", state: "queued"|"running"|"done"|"error"|"stopped", progress: 0..1, error?, clipId?, sourceId, created, position, device?, redone?, timing? }` (position: place in line, counting the job that is running; device: the picture comes from the visitor's device; redone: why that picture was not usable, so the server encoded the clip itself; timing: seconds the server needed for a device's clip, `{ check, sound, join }`)
 
 **Clip**: `{ id: "12 chars", owner, ownerName, title, created, width, height, fps, duration, size, hasThumb, sourceId, sourceGone, preset, gpu, device?, edit?: Edit, url, mp4 }` (sourceGone: the recording was deleted; the clip stays). `edit` is the cleaned settings used to make a finished clip; it is available only through signed-in clip API routes, never public pages or files.
 
@@ -76,8 +76,8 @@ The admin disabling someone or giving them a new password also removes their key
 | GET | `/api/status` | `{ user: { …, used, quota }, queue, siteName, presets, leveling, loudnessTarget, gpu: { available }, chunkSize, maxUpload, publicBase }`; the admin also gets `diskFree, ffmpeg, gpu details, running, retentionDays` |
 | GET | `/api/sources[?owner=<id>]` | Source[] newest first (`owner` filter: admin) |
 | GET / PATCH / DELETE | `/api/sources/<sid>` | read; `{ edit?, name? }` autosave; delete the recording (its clips stay online) |
-| POST | `/api/sources/<sid>/plan` | Edit → `{ w, h, fps, dur, audioKbps, cap, estBytes, maxBytes, mode, activeTracks, deviceKbps, … }` or 400. `deviceKbps`: the bitrate a visitor's device should aim for (send `device: true` in the Edit for a plan made for that), null if the recording has to be encoded on the server (HDR). `mode.kind` "2pass": lands near `estBytes`; "crf" (quality-based): `estBytes` is a rough guess and `maxBytes` (null if unknown) an upper bound |
-| POST | `/api/sources/<sid>/export` | Edit → 202 Job. 409 not ready, 413 when a friend is at quota (delete recordings/clips or ask the admin), 507 when free disk is below the configured reserve, 429 too many waiting exports (friends) |
+| POST | `/api/sources/<sid>/plan` | Edit → `{ w, h, fps, dur, audioKbps, cap, estBytes, maxBytes, mode, activeTracks, deviceKbps, … }` or 400. `deviceKbps`: the bitrate a visitor's device should aim for (send `device: true` in the Edit for a plan made for that), null if the recording has to be encoded on the server (HDR). `twin`: the waiting or running Job that already makes this very clip, or null. `mode.kind` "2pass": lands near `estBytes`; "crf" (quality-based): `estBytes` is a rough guess and `maxBytes` (null if unknown) an upper bound |
+| POST | `/api/sources/<sid>/export` | Edit → 202 Job. 409 not ready, 413 when a friend is at quota (delete recordings/clips or ask the admin), 507 when free disk is below the configured reserve, 429 too many waiting exports (friends), 409 with `twin: Job` when the same clip with the same settings is already being made (send `again: true` to make it anyway). `deviceError`: why the visitor's device could not make it, for the server log |
 | | …`/export` with `upload` | The Edit plus `upload: "<upload id>"`: a finished upload (all pieces there, **not** `/complete`d) with the clip's picture, encoded by the visitor's device: a silent H.264 MP4 of exactly the planned `w`×`h` and length, starting at the clip's start, picture fades included. The server checks it against the recording, adds the sound, and encodes the clip itself if anything is off. 404 unknown upload, 409 not all bytes arrived |
 | POST | `/api/sources/<sid>/preview` | → Source. Starts converting preview.mp4 if `preview` is "needed" or "error" (the editor calls this when the browser can't play the recording) |
 | POST | `/api/sources/<sid>/leveled` | `{ n, level }` → `{ url, peaks }` leveled preview of a track (made once, cached) |
@@ -87,6 +87,7 @@ The admin disabling someone or giving them a new password also removes their key
 | GET | `/api/sources/<sid>/recording` | the uploaded file itself, for encoding in the browser (Range, at most 8 MiB per answer) |
 | GET | (Range requests to editor and library media are answered in pieces of at most 8 MiB) `/api/sources/<sid>/preview.mp4`, `original.mp4` (if `direct` and the preview isn't made), `audio-<n>[-light\|-strong].m4a`, `peaks-<n>[-light\|-strong].json` | editor media |
 | GET | `/api/jobs/<id>` | Job |
+| POST | `/api/jobs/<id>/stop` | → Job. Stops a waiting or running export (owner or admin): its ffmpeg is killed, its unfinished files and its entry go away, everything else stays. 409 if it already ended or is not an export |
 | GET | `/api/clips[?owner=<id>]` | Clip[] |
 | GET / PATCH / DELETE | `/api/clips/<id>` | read; `{ title }`; delete (the link stops working) |
 | GET | `/api/clips/<id>.jpg` / `.mp4` | files, for the library |
@@ -106,4 +107,4 @@ The admin disabling someone or giving them a new password also removes their key
 | PATCH | `/api/users/<id>` | `{ name? (rename), quotaGB?, disabled?, resetPassword?: true, password? }` → `{ user, password? }`. Disabling or a new password signs them out |
 | DELETE | `/api/users/<id>?data=keep\|delete` | keep: their recordings/clips become the admin's; delete: removes them |
 
-Only one ffmpeg job runs at a time; the rest wait in a queue.
+One export runs at a time, and beside it one job of the editor's (preparing an upload, converting a preview); the rest wait. People take turns in both lines.

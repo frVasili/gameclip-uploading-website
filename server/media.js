@@ -1,5 +1,6 @@
 // ffmpeg/ffprobe work: probing uploads, making the editor's preview files, and rendering finished clips
 // to a size Discord will embed.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -96,10 +97,23 @@ export async function makePoster(src, at, outFile, info = {}) {
   fs.renameSync(tmp, outFile);
 }
 
+// The AbortSignal of the job this code runs for (set by the queue in api.js): stopping a job kills whatever ffmpeg it is running.
+export const stopSignal = new AsyncLocalStorage();
+export function killOnStop(child) {
+  const signal = stopSignal.getStore();
+  if (!signal) return;
+  const kill = () => child.kill('SIGKILL');
+  if (signal.aborted) kill();
+  signal.addEventListener('abort', kill);
+  child.on('close', () => signal.removeEventListener('abort', kill));
+}
+
 function run(bin, args, { duration, onProgress, nice = true, capture = false, stderr = false } = {}) {
   return new Promise((resolve, reject) => {
+    stopSignal.getStore()?.throwIfAborted();
     const full = nice ? ['-n', NICE, bin, ...args] : args;
     const child = spawn(nice ? 'nice' : bin, full, { stdio: ['ignore', 'pipe', 'pipe'] });
+    killOnStop(child);
     let out = Buffer.alloc(0), err = '', buf = '';
     child.stdout.on('data', (d) => {
       if (capture) { out = Buffer.concat([out, d]); return; }

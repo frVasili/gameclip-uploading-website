@@ -7,7 +7,7 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { config } from './config.js';
-import { probe, plan, isHdr, makeAudio, join, FFMPEG, SAFE } from './media.js';
+import { probe, plan, isHdr, makeAudio, join, killOnStop, FFMPEG, SAFE } from './media.js';
 
 // ---- the picture check ----
 const FULL_CHECK = 60;                // seconds: clips up to this long are compared from start to end
@@ -29,6 +29,7 @@ async function* smallFrames(file, start, dur, fps, w, h) {
   const child = spawn('nice', ['-n', String(config.encodeNice), FFMPEG, '-hide_banner', '-nostdin', '-v', 'error', '-threads', String(config.encodeThreads),
     '-ss', start.toFixed(3), '-t', dur.toFixed(3), ...SAFE, '-i', file, '-map', '0:v:0', '-an', '-sn', '-dn',
     '-vf', `fps=${fps},scale=${w}:${h}:flags=area,format=yuv420p`, '-f', 'rawvideo', '-'], { stdio: ['ignore', 'pipe', 'pipe'] });
+  killOnStop(child);
   let err = '';
   child.stderr.on('data', (d) => { err = (err + d).slice(-500); });
   const closed = new Promise((resolve) => { child.on('error', () => resolve(-1)); child.on('close', resolve); });
@@ -141,20 +142,21 @@ export const deviceCan = (info) => !isHdr(info) && (!!info.color || !/1[02]/.tes
 // The device's picture plus our sound. Returns the same as media.js render().
 export async function finishDeviceClip(src, info, edit, file, outFile, tmpDir, onProgress = () => {}) {
   if (!deviceCan(info)) throw new Error('HDR recordings are converted on the server');
-  const p = plan(info, edit), t0 = Date.now();
+  const p = plan(info, edit), t0 = Date.now(), timing = {};
+  const timed = (name, promise) => { const t = Date.now(); return promise.finally(() => { timing[name] = (Date.now() - t) / 1000; }); };
   const tmpA = path.join(tmpDir, `a-${path.basename(outFile, '.mp4')}.m4a`);
   try {
     // both run to the end even if one fails, so no ffmpeg is left writing into files cleaned up below
-    const [check, sound] = await Promise.allSettled([checkDeviceVideo(src, info, edit, p, file), makeAudio(src, info, edit, p, tmpA)]);
+    const [check, sound] = await Promise.allSettled([timed('check', checkDeviceVideo(src, info, edit, p, file)), timed('sound', makeAudio(src, info, edit, p, tmpA))]);
     for (const r of [check, sound]) if (r.status === 'rejected') throw r.reason;
     onProgress(0.9);
-    await join(file, tmpA, edit, p, outFile, honest(p, check.value.level))
-      .catch((e) => { console.warn('stream details left as they were:', e.message); return join(file, tmpA, edit, p, outFile); });
+    await timed('join', join(file, tmpA, edit, p, outFile, honest(p, check.value.level))
+      .catch((e) => { console.warn('stream details left as they were:', e.message); return join(file, tmpA, edit, p, outFile); }));
     const bytes = fs.statSync(outFile).size;
     if (p.cap && bytes > p.cap) throw new Error('over the size limit');
     onProgress(1);
     const c = check.value;
     console.log(`finished ${path.basename(outFile)}: ${p.dur.toFixed(1)} s at ${p.w}x${p.h} encoded by the visitor's device, checked in ${((Date.now() - t0) / 1000).toFixed(1)} s (${c.compared} frames, mean ${c.mean.toFixed(3)}, worst ${c.worst.toFixed(3)}, brightness ${c.luma.toFixed(1)}, colour ${c.chroma.toFixed(1)})`);
-    return { bytes, plan: p, gpu: false };
+    return { bytes, plan: p, gpu: false, timing };
   } finally { fs.rmSync(tmpA, { force: true }); }
 }
