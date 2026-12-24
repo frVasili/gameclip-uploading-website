@@ -5,6 +5,7 @@
 // encodes the clip on the server instead.
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
+import { PassThrough } from 'node:stream';
 import path from 'node:path';
 import { config } from './config.js';
 import { probe, plan, isHdr, makeAudio, join, killOnStop, FFMPEG, SAFE } from './media.js';
@@ -12,10 +13,14 @@ import { probe, plan, isHdr, makeAudio, join, killOnStop, FFMPEG, SAFE } from '.
 // ---- the picture check ----
 const FULL_CHECK = 90;                // seconds: clips up to this long are compared from start to end (jumping around is not faster until then)
 const WINDOWS = 30, WINDOW_SECS = 2;  // longer ones in this many places, spread evenly
-const STEP = 3;                       // every third frame is compared
+const STEP = 2;                       // every second frame is compared, or the next one the recording really has (see `skip`)
+const LONGEST = 8;                    // a picture that stands still is compared this often
 const SLACK = 2;                      // with the frames up to this many before and after (rounded timestamps)
 // Measured on real clips: see docs/architecture.md, "Encoding on the visitor's device".
 export const LIMITS = { low: 0.7, bad: 2, luma: 4, chroma: 2.5 };
+
+const NEAREST = [...Array(SLACK * 2 + 1)].map((_, i) => (i % 2 ? (i + 1) / 2 : -i / 2));   // 0, 1, -1, 2, -2
+const GOOD = 0.95;   // clearly the same picture: no need to look at the neighbours
 
 export function checkWindows(dur) {
   if (dur <= FULL_CHECK) return [[0, dur]];
@@ -23,19 +28,22 @@ export function checkWindows(dur) {
   return [...Array(WINDOWS)].map((_, i) => [i * gap, WINDOW_SECS]);
 }
 
-// Small raw frames (yuv420p) of a stretch of a video, one Buffer at a time.
-async function* smallFrames(file, start, dur, fps, w, h) {
+// Small raw frames (yuv420p) of a stretch of a video, one Buffer at a time. skip: leave out the frames no other frame needs (about
+// half in most recordings), a third less work; the frame before stands in for them, byte for byte. Only for the recording: a
+// damaged frame of the clip has to be seen.
+async function* smallFrames(file, start, dur, fps, w, h, skip = false) {
   const size = w * h * 1.5;
-  const child = spawn('nice', ['-n', String(config.encodeNice), FFMPEG, '-hide_banner', '-nostdin', '-v', 'error', '-threads', String(config.encodeThreads),
+  const child = spawn('nice', ['-n', String(config.encodeNice), FFMPEG, '-hide_banner', '-nostdin', '-v', 'error', '-threads', String(config.encodeThreads), ...(skip ? ['-skip_frame', 'noref'] : []),
     '-ss', start.toFixed(3), '-t', dur.toFixed(3), ...SAFE, '-i', file, '-map', '0:v:0', '-an', '-sn', '-dn',
     '-vf', `fps=${fps},scale=${w}:${h}:flags=area,format=yuv420p`, '-f', 'rawvideo', '-'], { stdio: ['ignore', 'pipe', 'pipe'] });
   killOnStop(child);
   let err = '';
   child.stderr.on('data', (d) => { err = (err + d).slice(-500); });
-  const closed = new Promise((resolve) => { child.on('error', () => resolve(-1)); child.on('close', resolve); });
+  const closed = new Promise((resolve) => { child.on('error', () => resolve(-1)); child.on('close', (code, signal) => resolve(signal || code)); });
   try {
     let parts = [], have = 0;
-    for await (const chunk of child.stdout) {
+    // read ahead (about 400 frames): a pipe holds three, and then the two decoders keep waiting for each other
+    for await (const chunk of child.stdout.pipe(new PassThrough({ highWaterMark: 8 << 20 }))) {
       parts.push(chunk); have += chunk.length;
       if (have < size) continue;
       const buf = Buffer.concat(parts);
@@ -43,7 +51,9 @@ async function* smallFrames(file, start, dur, fps, w, h) {
       for (; at + size <= buf.length; at += size) yield buf.subarray(at, at + size);
       parts = [buf.subarray(at)]; have = buf.length - at;
     }
-    if (await closed !== 0) throw new Error(`could not decode it: ${err.trim().split('\n').pop()}`);
+    const end = await closed;
+    if (typeof end === 'string') throw Object.assign(new Error(`the comparison was killed (${end})`), { interrupted: true });
+    if (end !== 0) throw new Error(`could not decode it: ${err.trim().split('\n').pop()}`);
   } finally { child.kill('SIGKILL'); }
 }
 
@@ -85,21 +95,26 @@ export async function comparePicture(src, clip, edit, p) {
   const windows = checkWindows(p.dur), part = windows.length > 1;
   for (const [at, len] of windows) {
     // the clip side of a window is a little longer, so its last frames also have neighbours to match
-    const mine = smallFrames(clip, at, len + (part ? 0.2 : 0), p.fps, w, h), theirs = smallFrames(src, edit.start + at, len, p.fps, w, h);
+    const mine = smallFrames(clip, at, len + (part ? 0.2 : 0), p.fps, w, h), theirs = smallFrames(src, edit.start + at, len, p.fps, w, h, true);
     const near = new Map();   // recent clip frames by number
-    let got = 0, ended = false, i = 0;
+    let got = 0, ended = false, i = 0, last = -LONGEST, before = null;
     try {
       for await (const frame of theirs) {
         const k = i++;
-        if (k % STEP || (part && k < SLACK)) continue;
+        const repeat = before && before.equals(frame);
+        before = frame;
+        if (part && k < SLACK) continue;
+        if (k - last < (repeat ? LONGEST : STEP)) continue;
+        last = k;
         while (!ended && got <= k + SLACK) { const f = await mine.next(); if (f.done) ended = true; else near.set(got++, f.value); }
         const want = faded(frame, fadeAt(edit, p.dur, at + k / p.fps), w, h);
         let best = null;
-        for (let j = Math.max(0, k - SLACK); j <= k + SLACK; j++) {
-          const f = near.get(j); if (!f) continue;
+        for (const d of NEAREST) {
+          const f = near.get(k + d); if (!f) continue;
           const l = likeness(want, f, w, h); if (!best || l.low > best.low) best = l;
+          if (best.low >= GOOD) break;
         }
-        for (const j of near.keys()) if (j < k + STEP - SLACK) near.delete(j);
+        for (const j of near.keys()) if (j < k + 1 - SLACK) near.delete(j);
         if (!best) { r.missing++; continue; }
         r.compared++; r.mean += best.ssim; r.luma += best.luma; r.chroma += best.chroma;
         if (best.low < r.worst) r.worst = best.low;
