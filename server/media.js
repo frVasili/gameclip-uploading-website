@@ -504,7 +504,7 @@ export async function render(src, info, edit, outFile, tmpDir, onProgress = () =
   const audioSide = async () => { sound = await makeAudio(src, info, edit, p, tmpA); };
   // GPU: decode on the GPU too when it can (much less work for the CPU), else decode on the CPU and upload
   let gpuMode = !useGpu ? false : !edit.videoFade && !isHdr(info) && !rotated(info) && FULL_GPU_CODECS.has(info.vcodec) && info.pixFmt === 'yuv420p' ? 'full' : 'upload';
-  const preset = p.dur <= 120 ? 'medium' : p.dur <= 600 ? 'fast' : 'veryfast';
+  const preset = p.dur <= 600 ? 'faster' : 'veryfast';   // against medium: a third less work, 0.4-0.7 VMAF points lower, about the same size
   const hwIn = () => gpuMode === 'full' ? ['-init_hw_device', `vaapi=va:${gpu.device}`, '-hwaccel', 'vaapi', '-hwaccel_device', 'va', '-hwaccel_output_format', 'vaapi', '-filter_hw_device', 'va']
     : gpuMode ? ['-init_hw_device', `vaapi=va:${gpu.device}`, '-filter_hw_device', 'va'] : [];
   const input = () => ['-hide_banner', '-nostdin', '-y', '-progress', 'pipe:1', '-nostats', ...hwIn(), ...cut()];
