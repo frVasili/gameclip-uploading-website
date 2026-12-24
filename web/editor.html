@@ -102,15 +102,17 @@
               <div><label for="fps">Frame rate</label>
                 <select id="fps"><option value="source">Original</option><option value="60">60 fps</option><option value="30">30 fps</option></select></div>
             </div>
-            <div id="whereWrap" hidden><label for="where">Encode on</label>
-              <select id="where" title="Remembered on this device"><option value="server">The server</option><option value="device">This device</option></select></div>
             <label class="inline gpu" id="gpuWrap" hidden title="Encodes on the graphics card: much faster, slightly lower quality for the same size"><input type="checkbox" id="gpu"> Fast GPU encode</label>
           </details>
+          <div id="whereWrap" hidden><label id="whereLabel">Encode on</label>
+            <div class="seg" id="where" role="group" aria-labelledby="whereLabel" title="Remembered on this device"><button type="button" data-where="server">The server</button><button type="button" data-where="device">This device</button></div>
+            <div class="wherenote" id="whereNote"></div></div>
           <div class="go-row">
             <button class="go big" id="export">Export &amp; get link</button>
             <button class="primary big icon" id="exportDl" title="Export &amp; download" aria-label="Export &amp; download"></button>
           </div>
         </fieldset>
+        <div id="active"></div>
         <div id="result" aria-live="polite"></div>
       </section>
       <section class="panel" id="exportsPanel" hidden>

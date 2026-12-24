@@ -7,7 +7,8 @@
 - `server/auth.js`: admin password (env, or generated into `data/admin-password.txt`), users created by the
   admin (password-only sign-in, so passwords are unique), scrypt hashes, sessions (hashed tokens), rate limiting.
 - `server/api.js`: signed-in API: chunked uploads, library, editor endpoints, exports, user management,
-  the one-at-a-time ffmpeg job queue, housekeeping (stale uploads, optional retention).
+  the ffmpeg job queues (one export and one editor job at a time), housekeeping (stale uploads, optional retention).
+- `server/queue.js`: who is next in a queue.
 - `server/uploads.js`: resumable upload in pieces (plus `writeWhole` for the one-request phone shortcut), several at once, any order (Cloudflare's 100 MB body limit;
   flaky connections; one request through the proxy is slower than the line).
 - `server/media.js`: probe, editor previews (silent video, per-track audio, peaks, leveled previews), the size
@@ -24,6 +25,7 @@
   new items pop into place, deleted ones shrink away; all of it is off under `prefers-reduced-motion`. Installable: `/manifest.webmanifest` (index.js) + `icon-192/512.png`, `apple-touch-icon.png`.
   `device.js` + `device-worker.js` encode clips in the browser (below); `mediabunny.js` is the vendored Mediabunny 1.66.8
   (`dist/bundles/mediabunny.min.mjs` from npm, unchanged; MPL-2.0, docs/mediabunny-license.txt), loaded only by the worker.
+  `leave.js`: the question before leaving a page with unfinished work, and the notice that says whether leaving is safe.
   `/enctest` (`enctest.*`) measures the visitor's browser video encoders.
   UI rules: no grey helper paragraphs (use structure, defaults, labels, `title` tooltips); no `confirm()`/`prompt()`
   (use the dialogs); numbers and timecodes in `.num`.
@@ -36,27 +38,42 @@
 - `Dockerfile`, `compose.yml`, `examples/`, `.github/workflows/docker.yml` (tests, then multi-arch image to GHCR).
 
 ## Encoding on the visitor's device
-Optional, chosen per device (`localStorage` `clips-encode`; asked on every load of a signed-in page until there is an answer, changed on the account page or under
-More options). The browser reads the trimmed part of the recording (`/recording`, Range), decodes and encodes it with WebCodecs
+Optional, chosen per device (`localStorage` `clips-encode`; asked on every load of a signed-in page until there is an answer, changed on the account page or
+above the Export button). The browser reads the trimmed part of the recording (`/recording`, Range), decodes and encodes it with WebCodecs
 in a worker, and uploads a silent MP4; the server makes the sound exactly as for its own encodes and joins the two. So no
 browser needs an AAC encoder (Firefox has none, Chromium only on some systems), and leveling and loudness stay the same.
 - The popup (`offerChoice`) recommends the device only with a hardware H.264 encoder, else the server. It is left out where the
   browser cannot encode at all. Closing it is no answer: exports use the server and it comes back on the next load. It is never
   on the sign-in, invite and public clip pages. WebCodecs needs https.
 - Any failure, a stall of 45 s, or "Use the server" falls back to the normal export. HDR recordings always use the server.
-- Colours: frames that need a canvas (scaling, rotation, fades, Firefox's BGRX frames) are converted to BT.709 limited range by
-  our own code. Given a canvas, Chromium 156 writes full range and Firefox 162 the BT.601 matrix labelled as BT.709.
+- Frames take the cheapest way that keeps the colours right (`put` in device-worker.js): straight from decoder to encoder (Chromium, also
+  when the clip is smaller than the recording: the encoder scales in YUV), pixels copied without a canvas (Firefox, full size), or a
+  canvas (rotation, fades, Firefox when scaling). The last two are converted to BT.709 limited range by our own code. Given a canvas, Chromium 156 writes full range and Firefox 162 the BT.601 matrix labelled as BT.709.
 - Chromium on AMD under Linux writes the SPS/PPS after the key frame's picture (Chromium issue 574768145), and then fails to make
   MP4 frames of it. `web/h264.js` takes the raw stream in Chromium and moves them to the MP4 header, whatever the order.
 - Chromium on Linux (VA-API) reports at most 30 fps for every hardware encoder (a placeholder in `vaapi_wrapper.cc`; no frame rate
   counts as 30), so a 60 fps clip looked like "no hardware". `findEncoder` then asks again with 30; the encoder is told 30 fps and
   30/fps of the bitrate, because it spends bitrate / 30 on every frame. The frames keep their real times. The server corrects the
   frame rate and level written inside the H.264 stream when it adds the sound.
-- "Details" on the account page (and `clipsDebug()`) shows every setting that was tried and how the last clip went.
+- A hardware encoder that fails early gets the clip again with frames from plain memory, then with a constant bitrate (`ways`).
+- "Details" on the account page (and `clipsDebug()`) shows every setting that was tried and the last six exports (`localStorage`
+  `clips-encode-log`, no names): where each ran, seconds per step, frames per second, and the step and error if one failed.
+- What limits the speed on Linux with VA-API: Chromium reads every frame back from the graphics card and uploads it again for the
+  encoder, one at a time. On an RX 6800 XT, 1080p60 HEVC to H.264 ran at 357 fps in ffmpeg on the card and at 214-234 fps through
+  main memory (measured 2026-12); the browser cannot beat the second number.
 - The server trusts nothing: codec, profile, size, length and bytes have to match the plan, and the picture is compared with
   the recording at 160 px width, every third frame (whole clip up to 60 s, else 30 windows of 2 s). `LIMITS` in device.js come
   from real clips: undamaged ones scored 0.82 or more in the worst blocks, clips broken by a GPU decoder had dozens of
   frames below 0.7. Short, small damage between the compared places can still slip through.
+
+## Queues, stopping, leaving
+- Exports and the editor's jobs have a queue each. Measured on a 6-core CPU: a preview conversion beside an export took 4.9 s instead of
+  3.7, the export 7.5 s instead of 7.1, with about 230 MB more memory. Preparing is a copy and goes before conversions.
+- Stopping aborts the job's signal; `media.js` kills whatever ffmpeg runs under it (`stopSignal`). `job.saved` marks the moment a clip
+  counts as finished: from then on it can't be stopped, only deleted. So a stop leaves a whole clip or nothing.
+- `holdPage` (leave.js) is held while leaving would lose something: an upload, an encode on this device, sending it. The site's own
+  dialog covers links and Back; the browser's covers closing, reloading and other addresses. Safari on iPhone and iPad never
+  fires `beforeunload` (WebKit bug 219102), so closing the tab there asks nothing; the notice on screen is the only warning.
 
 ## Measured facts the defaults rely on
 - Discord embeds (tested 2026-11): files up to 273 MB embedded; 290-401 MB were hit or miss; 421 MB and up

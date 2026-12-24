@@ -1,6 +1,7 @@
 // Editor: preview with live audio mixing, waveform timeline with trim handles, export.
-import { api, $, esc, fmtBytes, fmtTime, fmtDuration, parseTime, toast, copy, debounce, sleep, waitJob, jobText, renderHeader, requireUser, icon } from './common.js';
-import { deviceEncoder, encodeReport, noteEncode, encodeChoice, setEncodeChoice, offerChoice, encodeOnDevice, lastEncode } from './device.js';
+import { api, $, esc, fmtBytes, fmtTime, fmtDuration, parseTime, toast, copy, debounce, sleep, waitJob, jobText, renderHeader, requireUser, icon, ask, stopExport } from './common.js';
+import { deviceEncoder, encodeReport, noteEncode, encodeChoice, setEncodeChoice, offerChoice, encodeOnDevice } from './device.js';
+import { holdPage, notice } from './leave.js';
 
 const sid = location.pathname.split('/').pop();
 const base = `/api/sources/${sid}`;
@@ -516,7 +517,7 @@ $('#resetTrim').onclick = () => { edit.start = 0; edit.end = info.duration; show
 for (const k of ['fadeIn', 'fadeOut']) $(`#${k}`).addEventListener('input', (ev) => { edit[k] = Math.min(10, Math.max(0, Number(ev.target.value) || 0)); changed(); });
 $('#videoFade').onchange = (ev) => { edit.videoFade = ev.target.checked; changed(); };
 $('#normalize').onchange = (ev) => { edit.normalize = ev.target.checked; changed(); };
-$('#where').onchange = (ev) => { setEncodeChoice(ev.target.value); syncWhere(); updatePlan(); };
+$('#where').onclick = (ev) => { const v = ev.target.closest('[data-where]')?.dataset.where; if (v) { setEncodeChoice(v); syncWhere(); updatePlan(); } };
 $('#gpu').onchange = (ev) => { edit.gpu = ev.target.checked; changed(); };
 $('#title').addEventListener('input', (ev) => { edit.title = ev.target.value; changed(); });
 for (const k of ['resolution', 'fps']) $(`#${k}`).onchange = (ev) => { edit[k] = ev.target.value; changed(); };
@@ -529,8 +530,8 @@ let canDevice = null, serverGpu = false;
 const onDevice = () => !!canDevice && encodeChoice() === 'device';
 function syncWhere() {
   $('#whereWrap').hidden = !canDevice;
-  $('#where').value = onDevice() ? 'device' : 'server';
-  $('#where').options[1].textContent = canDevice === 'software' ? 'This device (slow, no hardware encoder)' : 'This device';
+  for (const b of $('#where').children) { const on = b.dataset.where === (onDevice() ? 'device' : 'server'); b.classList.toggle('on', on); b.setAttribute('aria-pressed', on); }
+  $('#whereNote').textContent = !onDevice() ? 'You can close the page while it encodes' : canDevice === 'hardware' ? 'Uses the graphics card. Keep the page open' : 'No hardware encoder found, so this is slow. Keep the page open';
   $('#gpuWrap').hidden = !serverGpu || onDevice();
 }
 
@@ -623,48 +624,113 @@ document.addEventListener('click', (e) => { const b = e.target.closest('[data-co
 $('#exportDl').innerHTML = icon('download');
 $('#export').onclick = () => runExport(false);
 $('#exportDl').onclick = () => runExport(true);
+// The progress of one export: what it is doing, a Stop button, and whether the page can be left
+const jobBox = (id = '') => `<div class="job" aria-live="off" ${id}><div class="row"><span class="num grow" data-text>starting…</span><button class="small danger" type="button" data-stop>${icon('stop')}Stop</button></div>
+  <div class="progress"><div data-bar></div></div><div class="stay" data-notice></div></div>`;
+const showJob = (el, text, done) => { el.querySelector('[data-text]').textContent = text; el.querySelector('[data-bar]').style.width = `${Math.round(done * 100)}%`; };
+const FREE = { busy: false, title: 'Video encoding, free to leave', text: 'The server makes the clip. It will be in your library.' };
+const STAY = { busy: true, title: 'Video encoding on this device, don’t navigate away!', text: 'Keep this page open until the clip has been sent to the server.' };
+const SENDING = { busy: true, title: 'Sending the video, don’t navigate away!', text: 'It’s encoded. The server still needs to receive it.' };
+const RECEIVED = { busy: false, title: 'Video sent, free to leave', text: 'The server has everything and finishes the clip.' };
+const PIPE = { hardware: 'this device’s graphics card', software: 'this device’s processor' };
+
+// The very same clip is already waiting or being made: ask before making it twice
+const again = (twin) => ask({ title: 'This clip is already being made', body: `The same part of this recording with the same settings: ${esc(jobText(twin))}.`,
+  actions: [{ label: 'Make a second one', value: true }, { label: 'Don’t start another', value: false, kind: 'primary' }] }).then((v) => v === true);
+
+// Brings the progress and its Stop button on screen: on phones the notice at the bottom would lie on top of them.
+function uncover(box) {
+  const top = document.querySelector('.notice:not([hidden])')?.getBoundingClientRect().top ?? 0;
+  if (box.getBoundingClientRect().bottom > (top > innerHeight / 2 ? top : innerHeight)) box.scrollIntoView({ block: 'center' });
+}
 async function runExport(download) {
-  const form = $('#exportForm'), out = $('#result');
+  const form = $('#exportForm'), out = $('#result'), at = new Date().toISOString(), t0 = performance.now();
+  const make = structuredClone(edit);   // the settings as they are now, also when the device takes a while
+  const stop = new AbortController(), noDevice = new AbortController();   // the whole export, or just this device's part
+  stop.signal.addEventListener('abort', () => noDevice.abort());
+  const device = onDevice();
   form.disabled = true;
+  // until the server has accepted the export, leaving would lose it
+  const release = holdPage(device ? 'Your clip is being encoded on this device. If you leave now, it is lost.' : 'Your clip has not reached the server yet.', () => stop.abort());
+  let job = null;
   try {
-    out.innerHTML = '<div class="job"><div class="row"><span class="num" id="jobText">starting…</span></div><div class="progress"><div id="jobBar"></div></div></div>';
-    const make = structuredClone(edit);   // the settings as they are now, also when the device takes a while
+    out.innerHTML = jobBox();
+    const box = out.querySelector('.job'), stopBtn = box.querySelector('[data-stop]');
+    stopBtn.onclick = () => { stopBtn.disabled = true; if (job) stopExport(job.id).then(() => { stopBtn.disabled = false; }); else stop.abort(); };
+    const halt = () => { if (stop.signal.aborted) throw new Error('stopped'); };
+    const p = await api(`${base}/plan`, { method: 'POST', body: { ...make, device } });
+    let twice = false;
+    if (p.twin) { twice = await again(p.twin); if (!twice) { out.innerHTML = ''; return; } }
+    halt();
     await api(base, { method: 'PATCH', body: { edit: make } });
-    const upload = onDevice() ? await tryDevice(make) : null;
-    const job = await api(`${base}/export`, { method: 'POST', body: upload ? { ...make, upload } : make });
+    let upload = null, reason = '', enc = '';
+    if (device) {
+      notice(STAY, { reopen: true });
+      box.insertAdjacentHTML('beforeend', '<button class="small" type="button" data-server>Use the server instead</button>');
+      box.querySelector('[data-server]').onclick = () => noDevice.abort();
+      uncover(box);
+      video.pause();   // leave the decoder to the encoding
+      try {
+        upload = await encodeOnDevice(source, make, p, at, ({ step, text, done }) => { showJob(box, text, done); if (step === 'send') notice(SENDING); }, noDevice.signal);
+        enc = canDevice;
+      } catch (e) {
+        halt();
+        console.warn('encoding on this device:', e);
+        reason = noDevice.signal.aborted ? '' : e.message;
+      }
+      box.querySelector('[data-server]').remove(); showJob(box, 'starting…', 0);
+    } else noteEncode({ at, where: 'server', why: canDevice ? 'chosen' : 'this browser cannot encode', size: `${p.w}x${p.h}`, fps: p.fps, secs: p.dur });
+    halt();
+    const body = { ...make, ...(upload ? { upload } : {}), ...(reason ? { deviceError: reason } : {}) };
+    const send = (extra) => api(`${base}/export`, { method: 'POST', body: { ...body, ...extra } });
+    // (the server also looks for the same clip: another tab may have started it meanwhile)
+    job = await send(twice ? { again: true } : {}).catch(async (e) => { if (e.status !== 409 || !e.data?.twin || !(await again(e.data.twin))) throw e; return send({ again: true }); });
+    release();
+    if (stop.signal.aborted) await stopExport(job.id);
+    notice(upload ? RECEIVED : reason ? { ...FREE, text: `This device could not make the clip (${reason}), so the server does.` } : FREE, { reopen: !!reason || !device });
+    if (!upload) uncover(box);
+    const sentAt = performance.now();
+    let told = false;
     const final = await waitJob(job.id, (j) => {
-      $('#jobText').textContent = jobText(j);
-      $('#jobBar').style.width = `${Math.round(j.progress * 100)}%`;
+      showJob(box, jobText(j), j.progress);
+      if (j.redone && !told) { told = true; notice({ ...FREE, text: `The server found a problem in this device’s clip (${j.redone}), so it makes the clip again.` }, { reopen: true }); }
     });
+    if (final.state === 'stopped') { out.innerHTML = ''; noteEncode({ at, stopped: true }); return; }
     if (final.state === 'error') throw new Error(final.error);
-    if (upload && lastEncode()) noteEncode({ ...lastEncode(), server: final.redone ? 'found errors and made it again' : 'accepted' });
-    if (final.redone) toast('The clip from this device had errors, so the server made it again');
+    const byDevice = upload && !final.redone, took = (performance.now() - t0) / 1000;
+    noteEncode({ at, server: { ...(upload ? { result: final.redone ? `made again: ${final.redone}` : 'accepted' } : {}), secs: +((performance.now() - sentAt) / 1000).toFixed(1), ...final.timing }, total: +took.toFixed(1) });
     const clip = await api(`/api/clips/${final.clipId}`);
-    out.innerHTML = clipCard(clip, true);
+    out.innerHTML = `${clipCard(clip, true)}<div class="madeby">Encoded by ${byDevice ? PIPE[enc] : 'the server'} in ${fmtDuration(took)}</div>`;
     if (download) {
       const a = Object.assign(document.createElement('a'), { href: `${clip.mp4}?download`, download: '' });
       document.body.append(a); a.click(); a.remove();
     } else navigator.clipboard?.writeText(clip.url).then(() => toast('Link copied - paste it in Discord'), () => {});
     renderExports();
   } catch (e) {
-    out.innerHTML = `<div class="failed">Export failed: ${esc(e.message)}</div>`;
-  } finally { form.disabled = false; }
+    if (stop.signal.aborted) { out.innerHTML = ''; noteEncode({ at, stopped: true }); if (!job) toast('Stopped'); }
+    else out.innerHTML = `<div class="failed">Export failed: ${esc(e.message)}</div>`;
+  } finally { release(); notice(null); form.disabled = false; watchJobs(); }
 }
 
-// The picture encoded and sent by this device: resolves with the upload's id, or null when the server has to do it.
-async function tryDevice(make) {
-  const out = $('#result'), stop = new AbortController();
-  out.querySelector('.job').insertAdjacentHTML('beforeend', '<div class="keep" id="keepOpen"><b>Keep this page open</b><button class="small" type="button" id="useServer">Use the server</button></div>');
-  $('#useServer').onclick = () => stop.abort();
-  video.pause();   // leave the decoder to the encoding
-  try {
-    return await encodeOnDevice(source, make, (text, f) => { $('#jobText').textContent = text; $('#jobBar').style.width = `${Math.round(f * 100)}%`; }, stop.signal);
-  } catch (e) {
-    console.warn('encoding on this device:', e);
-    if (!stop.signal.aborted) toast('This device could not make the clip, so the server does');
-    return null;
-  } finally { $('#keepOpen')?.remove(); $('#jobText').textContent = 'starting…'; $('#jobBar').style.width = '0'; }
+// Exports of this recording that were already going when the page opened (or were started in another tab)
+let watching = 0;
+async function watchJobs() {
+  const mine = ++watching, el = $('#active');
+  for (;;) {
+    const s = await api(base).catch(() => null);
+    if (mine !== watching) return;
+    if (s) {
+      const list = $('#exportForm').disabled ? [] : s.jobs.filter((j) => j.kind === 'render' && (j.state === 'queued' || j.state === 'running'));
+      const had = el.children.length;
+      if (list.map((j) => j.id).join() !== [...el.children].map((x) => x.dataset.job).join()) el.innerHTML = list.map((j) => jobBox(`data-job="${esc(j.id)}"`)).join('');
+      list.forEach((j, i) => { showJob(el.children[i], jobText(j), j.progress); el.children[i].querySelector('.stay').textContent = 'Free to leave'; });
+      if (had && !list.length) renderExports();
+      if (!list.length) return;
+    }
+    await sleep(1500);
+  }
 }
+$('#active').addEventListener('click', async (e) => { const b = e.target.closest('[data-stop]'); if (!b) return; b.disabled = true; await stopExport(b.closest('[data-job]').dataset.job); watchJobs(); });
 
 // ======================= start =======================
 async function load() {
@@ -714,7 +780,7 @@ async function load() {
   layout();
   edit.tracks.forEach((t, i) => { if (t.level !== 'off') useLevel(i); });
   updatePlan();
-  renderExports();
+  renderExports(); watchJobs();
   if (clipEdit) toast(`Loaded the settings of “${clipTitle}”`);
   requestAnimationFrame(frame);
 }

@@ -112,7 +112,12 @@ details.more summary:hover { color: var(--ink); }
 #result { margin-top: 14px; }
 #result:empty { display: none; }
 .job .row { margin-bottom: 7px; }
-.job .keep { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 9px; font-size: 13px; }
+.job .row { display: flex; align-items: center; gap: 8px; } .job .grow { flex: 1; min-width: 0; }
+.job .stay { margin-top: 7px; } .job [data-server] { margin-top: 8px; }
+#active { display: grid; gap: 12px; } #active:not(:empty) { margin-top: 14px; }
+#where { display: flex; margin-top: 2px; } #where button { flex: 1; min-height: 28px; font-size: 13px; } #where button.on { background: var(--sel); color: #fff; }
+.wherenote { margin: 5px 0 14px; font-size: 12px; color: var(--ink2); }
+.madeby { margin-top: 7px; font-size: 12px; color: var(--ink2); }
 .result { padding: 12px; border-radius: 6px; background: #f4f6f9; border: 1px solid #c9ced6; }
 .result .link { display: block; margin: 8px 0 10px; padding: 8px 10px; border-radius: var(--r-s); background: #fff; border: 1px solid #c9ced6; color: var(--aqua2); font-size: 14px; overflow-wrap: anywhere; text-decoration: none; }
 .result .link:hover { text-decoration: underline; }

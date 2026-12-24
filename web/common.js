@@ -1,5 +1,8 @@
 // Shared helpers for the library and editor pages.
 
+// Set by leave.js on pages whose work would be lost by leaving: asks first, or gives up without asking.
+export const pageGuard = { mayLeave: async () => true, drop() {} };
+
 // fetch wrapper: JSON in/out, sends the X-Clips header the server requires on every change, throws on errors
 export async function api(path, { method = 'GET', body } = {}) {
   const opts = { method, headers: {} };
@@ -9,10 +12,10 @@ export async function api(path, { method = 'GET', body } = {}) {
   let data = null;
   try { data = await res.json(); } catch { /* empty body */ }
   if (res.status === 401 && !path.startsWith('/api/me') && !path.startsWith('/api/login')) {
-    location.href = '/home';   // session ended: back to the sign-in page
+    pageGuard.drop(); location.href = '/home';   // session ended: back to the sign-in page
     throw new Error('not signed in');
   }
-  if (!res.ok) throw Object.assign(new Error(data?.error || `${res.status} ${res.statusText}`), { status: res.status });
+  if (!res.ok) throw Object.assign(new Error(data?.error || `${res.status} ${res.statusText}`), { status: res.status, data });
   return data;
 }
 
@@ -31,7 +34,7 @@ export function renderHeader(user, siteName, { page = '', title = '', side = tru
     <div class="right"><span class="status" id="saved" aria-live="polite"></span>
       <a class="chip" href="${account}" title="Your account"><span class="avatar">${esc(initials(user.name))}</span><span class="who">${esc(user.name)}</span></a>
       <button class="small" id="logout">Sign out</button></div>`;
-  h.querySelector('#logout').onclick = async () => { await api('/api/logout', { method: 'POST' }).catch(() => {}); location.href = '/home'; };
+  h.querySelector('#logout').onclick = async () => { if (!(await pageGuard.mayLeave())) return; await api('/api/logout', { method: 'POST' }).catch(() => {}); location.href = '/home'; };
   document.body.classList.toggle('no-side', !side);
   document.querySelector('nav.side')?.remove();
   if (!side) return;
@@ -55,6 +58,7 @@ const ICONS = {
   edit: 'M4 20h4L19 9l-4-4L4 16zM13 7l4 4', check: 'M5 12.5l4.5 4.5L19 7.5', x: 'M6 6l12 12M18 6L6 18', download: 'M12 4v12M6 11l6 6 6-6M4 20h16',
   open: 'M14 4h6v6M20 4l-9 9M18 14v6H4V6h6', scissors: 'M6 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM8.1 7.9L20 20M8.1 16.1L20 4',
   image: 'M4 5h16v14H4zM4 16l5-5 4 4 3-3 4 4M15.5 9.5h.01', keyboard: 'M3 6h18v12H3zM7 10h.01M11 10h.01M15 10h.01M7 14h10', plus: 'M12 5v14M5 12h14', minus: 'M5 12h14',
+  stop: 'M7 7h10v10H7z', warn: 'M12 4l9 16H3zM12 10v5M12 17.6h.01',
   key: 'M7 15.5a3.5 3.5 0 1 0 0-7a3.5 3.5 0 0 0 0 7zM10.5 12H21M17.5 12v3.5M20.5 12v2.5',
 };
 export const icon = (name) => `<svg class="ic" viewBox="0 0 24 24" aria-hidden="true"><path d="${ICONS[name] || ''}"/></svg>`;
@@ -204,9 +208,12 @@ export const debounce = (fn, ms) => { let t; return (...a) => { clearTimeout(t);
 export async function waitJob(id, onUpdate) {
   for (;;) {
     let job;
-    try { job = await api(`/api/jobs/${id}`); } catch (e) { await sleep(2000); continue; }
+    try { job = await api(`/api/jobs/${id}`); } catch (e) {
+      if (e.status === 404) return { id, state: 'error', error: 'the server was restarted' };
+      await sleep(2000); continue;
+    }
     onUpdate?.(job);
-    if (job.state === 'done' || job.state === 'error') return job;
+    if (job.state === 'done' || job.state === 'error' || job.state === 'stopped') return job;
     await sleep(job.state === 'queued' ? 2000 : 1000);
   }
 }
@@ -214,9 +221,14 @@ export async function waitJob(id, onUpdate) {
 export function jobText(job) {
   if (!job) return '';
   if (job.state === 'queued') return job.position > 1 ? `waiting (${job.position - 1} ahead)` : 'waiting';
-  if (job.state === 'running') return `${{ prepare: 'preparing', preview: 'converting' }[job.kind] || 'encoding'} ${Math.round(job.progress * 100)}%`;
+  if (job.state === 'running') return `${{ prepare: 'preparing', preview: 'converting' }[job.kind] || (job.device ? 'the server is checking and finishing it' : 'encoding on the server')} ${Math.round(job.progress * 100)}%`;
   if (job.state === 'error') return `failed: ${job.error}`;
   return 'done';
+}
+
+// Stops an export that waits or runs on the server.
+export async function stopExport(id) {
+  try { await api(`/api/jobs/${id}/stop`, { method: 'POST' }); toast('Stopped'); } catch (e) { toast(e.status === 409 ? 'It had already finished' : e.message, true); }
 }
 
 // One piece of an upload (PUT /api/uploads/<id>?offset=N). xhrs: a Set that holds the request while it runs, to abort it.

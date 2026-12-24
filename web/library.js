@@ -1,5 +1,6 @@
 // Home page: sign in, upload recordings (in resumable pieces), list clips and recordings.
-import { api, $, esc, fmtBytes, fmtDuration, ago, toast, copy, jobText, renderHeader, ownerTag, sleep, icon, ask, confirmDialog, promptDialog, menu, blocks, play, calm, putPiece, stayAwake } from './common.js';
+import { api, $, esc, fmtBytes, fmtDuration, ago, toast, copy, jobText, renderHeader, ownerTag, sleep, icon, ask, confirmDialog, promptDialog, menu, blocks, play, calm, putPiece, stayAwake, stopExport } from './common.js';
+import { holdPage, leaveTo, notice } from './leave.js';
 import { offerChoice } from './device.js';
 
 let me = null, status = null, pollTimer = null, ownerFilter = '';
@@ -47,16 +48,32 @@ $('#loginForm').onsubmit = async (e) => {
 // slower than the connection, and the proxy holds each piece before passing it on. The upload id is remembered per file, so choosing the same file
 // again after a dropped connection or a closed tab continues where it stopped.
 const UPLOAD_PARALLEL = 3;
-const pending = [];
-let uploading = false;
+const pending = [];   // files waiting for their turn: { file, single, row }
+let uploading = false, release = null;
 const resumeKey = (f) => `clips-upload:${f.name}:${f.size}:${f.lastModified}`;
 
 function addFiles(files) {
   const list = [...files].filter((f) => f.size > 0);
   if (!list.length) return;
   const single = list.length === 1 && !uploading && !pending.length;
-  pending.push(...list.map((f) => ({ file: f, single })));
+  pending.push(...list.map((f) => { const item = { file: f, single, row: uploadRow(f) }; item.row.stop = () => { pending.splice(pending.indexOf(item), 1); item.row.el.remove(); syncEmpty(); showUploading(); }; return item; }));
+  release ||= holdPage('Your upload isn’t finished. If you leave, it stops. To continue it later, choose the same file again.', () => { for (const u of [...running]) u(); pending.length = 0; });
+  showUploading({ reopen: !uploading });
   pumpUploads();
+}
+const running = new Set();   // stops the requests of an upload, so that it can be continued later
+function showUploading(how) {
+  const n = pending.length + (uploading ? 1 : 0);
+  if (n) notice({ busy: true, title: `${n > 1 ? `${n} videos` : 'Video'} uploading, don’t navigate away!`, text: 'Keep this page open until the upload is done.' }, how);
+}
+function uploadRow(file) {
+  const el = document.createElement('div'), row = { el, stop: null };
+  el.className = 'upload';
+  el.innerHTML = `<div class="urow"><span class="uname" title="${esc(file.name)}">${esc(file.name)}</span><button class="small danger" data-cancel type="button">${icon('stop')}Stop</button></div>
+    <div class="progress"><div></div></div><div class="ustat"><span class="num" data-stat>waiting</span><span class="stay" data-notice></span></div>`;
+  el.querySelector('[data-cancel]').onclick = () => row.stop?.();
+  $('#uploads').append(el); syncEmpty();
+  return row;
 }
 document.addEventListener('visibilitychange', () => { if (uploading) stayAwake(true); });
 
@@ -64,27 +81,31 @@ async function pumpUploads() {
   if (uploading || !pending.length) return;
   uploading = true;
   stayAwake(true);
-  const { file, single } = pending.shift();
+  const { file, single, row } = pending.shift();
+  let to = null;
   try {
-    const src = await uploadOne(file);
-    if (single && !pending.length) { uploading = false; location.href = `/edit/${src.id}`; return; }
+    const src = await uploadOne(file, row);
+    if (single && !pending.length) { to = `/edit/${src.id}`; return; }
     refresh();
   } catch (e) {
     if (e.message !== 'cancelled') toast(`${file.name}: ${e.message}`, true);
-  } finally { uploading = false; if (!pending.length) stayAwake(false); pumpUploads(); }
+  } finally {
+    uploading = false;
+    if (pending.length) { showUploading(); pumpUploads(); }
+    else { stayAwake(false); notice(null); release?.(to); release = null; }
+  }
 }
 
-async function uploadOne(file) {
-  const el = document.createElement('div');
-  el.className = 'upload';
-  el.innerHTML = `<div class="urow"><span class="uname" title="${esc(file.name)}">${esc(file.name)}</span><button class="small" data-cancel type="button">Cancel</button></div>
-    <div class="progress"><div></div></div><div class="ustat num" data-stat>starting…</div>`;
-  $('#uploads').append(el); syncEmpty();
+async function uploadOne(file, row) {
+  const el = row.el;
   const bar = el.querySelector('.progress > div'), stat = el.querySelector('[data-stat]');
   const xhrs = new Set();
   let cancelled = false, up = null;
-  el.querySelector('[data-cancel]').onclick = () => {
-    cancelled = true; for (const x of xhrs) x.abort();
+  stat.textContent = 'starting…';
+  const halt = () => { cancelled = true; for (const x of xhrs) x.abort(); };
+  running.add(halt);
+  row.stop = () => {
+    halt();
     if (up) api(`/api/uploads/${up.id}`, { method: 'DELETE' }).catch(() => {});
     localStorage.removeItem(resumeKey(file));
   };
@@ -137,6 +158,7 @@ async function uploadOne(file) {
       if (!firstError) { firstError = e; cancelled = true; for (const x of xhrs) x.abort(); }
     })));
     if (firstError) throw firstError;
+    row.stop = null; el.querySelector('[data-cancel]').disabled = true;   // it is all there: nothing left to stop
     stat.textContent = 'checking the video…';
     const src = await api(`/api/uploads/${up.id}/complete`, { method: 'POST' });
     localStorage.removeItem(resumeKey(file));
@@ -144,7 +166,7 @@ async function uploadOne(file) {
   } catch (e) {
     if (e.status && e.status >= 400 && e.status < 500 && e.status !== 409) localStorage.removeItem(resumeKey(file));
     throw e;
-  } finally { el.remove(); syncEmpty(); }
+  } finally { running.delete(halt); el.remove(); syncEmpty(); }
 }
 
 // ---- drop / pick ----
@@ -156,7 +178,6 @@ const hasFiles = (e) => [...(e.dataTransfer?.types || [])].includes('Files');
 for (const ev of ['dragenter', 'dragover']) document.addEventListener(ev, (e) => { e.preventDefault(); if (me && hasFiles(e)) veil.hidden = false; });
 for (const ev of ['dragleave', 'drop']) document.addEventListener(ev, (e) => { e.preventDefault(); if (ev === 'drop' || !e.relatedTarget) veil.hidden = true; });
 document.addEventListener('drop', (e) => { if (me) addFiles(e.dataTransfer.files); });
-window.addEventListener('beforeunload', (e) => { if (uploading) { e.preventDefault(); e.returnValue = ''; } });
 
 // ======================= lists =======================
 // A list's DOM is only replaced when its HTML changed, so hover, focus and loaded images survive the polling.
@@ -202,7 +223,7 @@ function sourceRow(s) {
   const i = s.info, job = s.jobs?.[0];
   const pending = s.exports.filter((x) => x.state === 'queued' || x.state === 'running');
   const failed = s.exports.filter((x) => x.state === 'error');
-  const st = s.status === 'ready' ? (pending.length ? `<span class="badge busy">${esc(jobText(s.jobs.find((j) => j.kind === 'render')) || 'exporting')}</span>` : '<span class="badge ready">ready</span>')
+  const st = s.status === 'ready' ? (pending.length ? `<span class="badge busy">${pending.length > 1 ? `${pending.length} exports` : 'exporting'}</span>` : '<span class="badge ready">ready</span>')
     : s.status === 'error' ? '<span class="badge error">error</span>' : `<span class="badge busy">${esc(job ? jobText(job) : 'preparing')}</span>`;
   const tracks = i.audio.length ? `${i.audio.length} audio track${i.audio.length > 1 ? 's' : ''}` : 'no audio';
   const done = s.exports.filter((x) => x.state === 'done').length;
@@ -217,6 +238,7 @@ function sourceRow(s) {
       <div class="rmeta num">${fmtDuration(i.duration)}<span class="wide"> · ${i.width}×${i.height} · ${i.fps} fps · ${tracks} · ${esc(ago(s.created))}</span><span class="narrow"> · ${esc(fmtBytes(s.size))}</span></div>
       ${me.admin && s.owner !== me.id ? ownerTag(s.ownerName) : ''}
       ${s.status === 'error' ? `<div class="bad small">${esc(s.error)}</div>` : ''}
+      ${pending.length ? `<div class="going">${pending.map((x) => { const j = s.jobs.find((y) => y.clipId === x.clipId); return j ? `<div class="go1"><span class="gt"><b>${esc(x.title || 'Untitled clip')}</b><span class="num">${esc(jobText(j))} · free to leave</span></span><button class="small danger" data-stopjob="${esc(j.id)}" type="button" aria-label="Stop encoding ${esc(x.title || 'this clip')}">${icon('stop')}Stop</button></div>` : ''; }).join('')}</div>` : ''}
       ${failed.length ? `<div class="fails">${failed.map((x) => `<div class="fail"><span class="bad small">Export "${esc(x.title || 'untitled')}" failed: ${esc(x.error)}</span>
         <button class="small" data-forget="${s.id}/${x.clipId}" type="button">Dismiss</button></div>`).join('')}</div>` : ''}
     </div>
@@ -299,7 +321,7 @@ function clipMenu(btn, c) {
   menu(btn, [
     { label: 'Open page', icon: 'open', run: () => window.open(c.url, '_blank', 'noopener') },
     { label: 'Copy direct link', icon: 'link', run: () => copy(c.mp4, 'Direct .mp4 link copied - Discord shows just the video') },
-    ...(!c.sourceGone ? [{ label: 'Edit', icon: 'scissors', run: () => { location.href = `/edit/${c.sourceId}?clip=${c.id}`; } }] : []),
+    ...(!c.sourceGone ? [{ label: 'Edit', icon: 'scissors', run: () => leaveTo(`/edit/${c.sourceId}?clip=${c.id}`) }] : []),
     { label: 'Rename', icon: 'edit', run: async () => {
       const title = await promptDialog('Rename clip', { label: 'Title', value: c.title });
       if (title === null || !title.trim() || title.trim() === c.title) return;
@@ -350,6 +372,7 @@ $('#app').addEventListener('click', async (e) => {
     if (d.delsrc) { const x = sourcesById.get(d.delsrc); return x && deleteSource(x); }
     if (d.clipmenu) { const c = clipsById.get(d.clipmenu); return c && clipMenu(b, c); }
     if (d.srcmenu) { const s = sourcesById.get(d.srcmenu); return s && sourceMenu(b, s); }
+    if (d.stopjob) { b.disabled = true; await stopExport(d.stopjob); return refresh(); }
     if (d.forget) {
       const [sid, clipId] = d.forget.split('/');
       await api(`/api/sources/${sid}/exports/${clipId}`, { method: 'DELETE' });
@@ -402,7 +425,7 @@ if (matchMedia('(hover: hover)').matches) {
   document.addEventListener('click', (e) => {
     const a = e.target.closest?.('nav.side a[data-side]'); if (!a) return;
     e.preventDefault();
-    history.replaceState(null, '', a.dataset.side === 'recordings' ? '#recordings' : location.pathname);
+    history.replaceState(history.state, '', a.dataset.side === 'recordings' ? '#recordings' : location.pathname);
     go(a.dataset.side);
   });
   // arriving from another page with /home#recordings: the list is not there yet when the browser tries to jump

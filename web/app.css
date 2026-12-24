@@ -214,6 +214,21 @@ dialog.dlg .actions { display: flex; gap: 10px; justify-content: flex-end; margi
 .login .err { margin-top: 10px; min-height: 20px; color: var(--red); font-weight: 600; }
 .login .err:empty { visibility: hidden; }
 
+/* ---------- the notice while something runs (web/leave.js): "free to leave" or "don't navigate away" ---------- */
+.notice { position: sticky; top: calc(var(--bar) + 8px); z-index: 18; margin-bottom: 14px; }
+.notice[hidden] { display: none; }
+.notice-in { display: flex; align-items: flex-start; gap: 10px; max-width: 620px; margin: 0 auto; padding: 10px 10px 10px 14px; border: 1px solid #7fae84; border-radius: 8px; background: linear-gradient(#f4fbf4, #dff0e0); box-shadow: inset 0 1px 0 #fff, 0 6px 18px rgba(0,0,0,.22); }
+.notice.busy .notice-in { border-color: #c79a3c; background: linear-gradient(#fffaf0, #fbe9c4); }
+.notice b { font-size: 14px; } .notice p { margin: 2px 0 0; color: var(--ink2); overflow-wrap: anywhere; }
+.notice-in > div { flex: 1; min-width: 0; } .notice-in > svg.ic { flex: none; width: 22px; height: 22px; color: var(--lime); } .notice.busy .notice-in > svg.ic { color: var(--amber); }
+.stay { font-size: 12px; font-weight: 600; color: var(--lime); } .stay.busy { color: var(--amber); } .stay:empty { display: none; }
+@media (max-width: 760px) {
+  .notice { position: fixed; top: auto; bottom: 0; left: 0; right: 0; margin: 0; padding: 8px 10px calc(8px + env(safe-area-inset-bottom)); z-index: 28; background: rgba(236,236,236,.96); border-top: 1px solid #8e8e8e; }
+  body:not(.no-side) .notice { bottom: 56px; padding-bottom: 8px; }
+  body { padding-bottom: var(--notice-h, 0px); }
+  .notice-in { box-shadow: inset 0 1px 0 #fff; } .notice button.icon { min-width: 36px; min-height: 36px; }
+}
+
 /* ---------- motion: the springy, physical moves of old iOS (off when the system asks for reduced motion) ---------- */
 @media (prefers-reduced-motion: no-preference) {
   /* alert boxes pop out with a little overshoot and shrink away */
@@ -240,6 +255,9 @@ dialog.dlg .actions { display: flex; gap: 10px; justify-content: flex-end; margi
   /* wrong password: the form shakes its head */
   .shake { animation: shake .42s ease-in-out; }
   @keyframes shake { 15% { transform: translateX(-12px); } 35% { transform: translateX(10px); } 55% { transform: translateX(-7px); } 75% { transform: translateX(4px); } }
+  /* the notice drops down from the toolbar like a sheet */
+  .notice-in { animation: sheet .28s cubic-bezier(.2,.9,.3,1); }
+  @keyframes sheet { from { transform: translateY(-14px); opacity: 0; } }
   /* new things pop into place, deleted things shrink to nothing */
   .arrive { animation: arrive .45s cubic-bezier(.2,.9,.3,1); }
   @keyframes arrive { 0% { transform: scale(.7); opacity: 0; } 60% { transform: scale(1.04); opacity: 1; } 100% { transform: scale(1); } }
