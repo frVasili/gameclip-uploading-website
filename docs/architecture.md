@@ -62,7 +62,7 @@ browser needs an AAC encoder (Firefox has none, Chromium only on some systems), 
   encoder, one at a time. On an RX 6800 XT, 1080p60 HEVC to H.264 ran at 357 fps in ffmpeg on the card and at 214-234 fps through
   main memory (measured 2026-12); the browser cannot beat the second number.
 - The server trusts nothing: codec, profile, size, length and bytes have to match the plan, and the picture is compared with
-  the recording at 160 px width, every third frame (whole clip up to 60 s, else 30 windows of 2 s). `LIMITS` in device.js come
+  the recording at 160 px width, every third frame (whole clip up to 90 s, else 30 windows of 2 s). `LIMITS` in device.js come
   from real clips: undamaged ones scored 0.82 or more in the worst blocks, clips broken by a GPU decoder had dozens of
   frames below 0.7. Short, small damage between the compared places can still slip through.
 

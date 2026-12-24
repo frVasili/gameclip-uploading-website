@@ -10,7 +10,7 @@ import { config } from './config.js';
 import { probe, plan, isHdr, makeAudio, join, killOnStop, FFMPEG, SAFE } from './media.js';
 
 // ---- the picture check ----
-const FULL_CHECK = 60;                // seconds: clips up to this long are compared from start to end
+const FULL_CHECK = 90;                // seconds: clips up to this long are compared from start to end (jumping around is not faster until then)
 const WINDOWS = 30, WINDOW_SECS = 2;  // longer ones in this many places, spread evenly
 const STEP = 3;                       // every third frame is compared
 const SLACK = 2;                      // with the frames up to this many before and after (rounded timestamps)
